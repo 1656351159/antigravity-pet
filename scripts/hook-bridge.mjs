@@ -180,9 +180,127 @@ function detectBackground(payload) {
   if (!payload || typeof payload !== 'object') return false;
   if (payload.isBackground === true || payload.background === true) return true;
   const mode = String(payload.mode || payload.runMode || '').toLowerCase();
-  if (mode === 'background' || mode === 'daemon') return true;
+  if (mode === 'background' || mode === 'daemon' || mode === 'async') return true;
   const src = String(payload.hookSource || payload.source || payload.trigger || '').toLowerCase();
-  return /background|daemon|cron|subagent|schedule/.test(src);
+  return /background|daemon|cron|subagent|schedule|timer|automation|workflow|async/.test(src);
+}
+
+function extractToolOutputText(payload) {
+  const raw = payload?.toolResponse ?? payload?.toolResult ?? payload?.result ?? payload?.output ?? '';
+  if (!raw) return '';
+  if (typeof raw === 'string') return raw;
+  try { return JSON.stringify(raw); } catch { return ''; }
+}
+
+function shortBgId(prefix, raw) {
+  const clean = String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(-24);
+  return clean ? `${prefix}:${clean}` : prefix;
+}
+
+function detectBackgroundToolAction(payload, conversationId, title) {
+  const toolCall = payload?.toolCall || { name: payload?.toolName || '', args: payload?.toolArgs || {} };
+  const rawName = String(toolCall.name || payload?.toolName || '').trim();
+  const baseName = rawName.split(':').pop().split('.').pop();
+  const lowName = baseName.toLowerCase();
+  const args = (toolCall.args && typeof toolCall.args === 'object') ? toolCall.args : {};
+  const outText = extractToolOutputText(payload);
+
+  // 1. 终止/清理后台任务
+  if (lowName === 'manage_task') {
+    const act = String(args.Action || args.action || '').toLowerCase();
+    if (act === 'kill') {
+      const tid = String(args.TaskId || args.taskId || '').trim();
+      return { action: 'done', bgId: tid ? shortBgId(`${conversationId}:bg:cmd`, tid) : '', clearByParent: !tid, bgLabel: '后台命令' };
+    }
+    return null;
+  }
+  if (lowName === 'manage_subagents') {
+    const act = String(args.Action || args.action || '').toLowerCase();
+    if (act === 'kill_all') {
+      return { action: 'done', bgId: '', clearByParent: true, bgLabel: '后台子代理' };
+    }
+    if (act === 'kill') {
+      const ids = Array.isArray(args.ConversationIds) ? args.ConversationIds : [];
+      return { action: 'done', bgIds: ids.map(String), clearByParent: ids.length === 0, bgLabel: '后台子代理' };
+    }
+    return null;
+  }
+  if (lowName === 'swarm') {
+    const act = String(args.action || args.Action || '').toLowerCase();
+    if (act === 'kill') {
+      return { action: 'done', bgId: '', clearByParent: true, bgLabel: 'Swarm 协作' };
+    }
+    if (act === 'add') {
+      const member = String(args.name || 'worker').trim();
+      return {
+        action: 'start',
+        bgId: `${conversationId}:bg:swarm:${member}`,
+        msgZh: `Swarm: ${member}`,
+        msgEn: `Swarm: ${member}`,
+        title: title || `Swarm ${member}`
+      };
+    }
+    return null;
+  }
+
+  // 2. 后台跑代码（Daemon / 短 WaitMsBeforeAsync / 输出明确转入后台任务）
+  if (lowName === 'run_command' || lowName === 'execute_command' || lowName === 'shell' || lowName === 'bash') {
+    const isDaemon = args.IsDaemon === true || args.isDaemon === true || args.background === true || args.isBackground === true;
+    const waitMs = Number(args.WaitMsBeforeAsync ?? args.waitMsBeforeAsync);
+    const isQuickAsync = Number.isFinite(waitMs) && waitMs > 0 && waitMs <= 2000;
+    const taskIdMatch = outText.match(/task id[:\s]+([a-zA-Z0-9_/-]+)/i);
+    const outIsBg = /running as a background task|running in the background/i.test(outText);
+    if (isDaemon || isQuickAsync || outIsBg || taskIdMatch) {
+      const summary = String(args.toolSummary || args.CommandLine || args.command || '').replace(/\s+/g, ' ').trim();
+      const shortSum = summary.length > 18 ? `${summary.slice(0, 18)}…` : summary;
+      const bgId = taskIdMatch
+        ? shortBgId(`${conversationId}:bg:cmd`, taskIdMatch[1])
+        : `${conversationId}:bg:cmd:${isDaemon ? 'daemon' : 'async'}`;
+      return {
+        action: 'start',
+        bgId,
+        msgZh: shortSum ? `后台: ${shortSum}` : '后台运行代码',
+        msgEn: shortSum ? `Bg: ${shortSum}` : 'Bg command',
+        title: shortSum || title || '后台命令'
+      };
+    }
+    return null;
+  }
+
+  // 3. Agent 自行定时（Cron / Timer / Schedule）
+  if (lowName === 'schedule' || lowName === 'cron' || lowName === 'timer' || lowName === 'set_timer') {
+    const cronExpr = String(args.CronExpression || args.cron || '').trim();
+    const durSec = Number(args.DurationSeconds || args.duration || 0);
+    const promptHint = String(args.Prompt || args.prompt || '').replace(/\s+/g, ' ').trim();
+    const shortHint = promptHint.length > 16 ? `${promptHint.slice(0, 16)}…` : promptHint;
+    const isCron = Boolean(cronExpr) || args.IsDaemon === true;
+    const bgId = `${conversationId}:bg:sched:${isCron ? 'cron' : 'timer'}`;
+    return {
+      action: 'start',
+      bgId,
+      msgZh: isCron ? `定时任务 ${cronExpr || ''}`.trim() : `定时等待 ${durSec > 0 ? durSec + 's' : ''}`.trim(),
+      msgEn: isCron ? `Cron ${cronExpr || ''}`.trim() : `Timer ${durSec > 0 ? durSec + 's' : ''}`.trim(),
+      title: shortHint || title || (isCron ? '定时任务' : '定时等待')
+    };
+  }
+
+  // 4. 后台子代理与工作流
+  if (lowName === 'invoke_subagent' || lowName === 'run_workflow') {
+    const cidMatch = outText.match(/"conversationId"\s*:\s*"([^"]+)"/i) || outText.match(/conversationId[:\s]+([a-zA-Z0-9-]+)/i);
+    const roleOrDesc = String(args.Role || args.Description || args.TypeName || '').replace(/\s+/g, ' ').trim();
+    const shortRole = roleOrDesc.length > 18 ? `${roleOrDesc.slice(0, 18)}…` : roleOrDesc;
+    const isWf = lowName === 'run_workflow';
+    const bgId = cidMatch ? cidMatch[1] : `${conversationId}:bg:${isWf ? 'wf' : 'sub'}`;
+    return {
+      action: 'start',
+      bgId,
+      msgZh: shortRole ? `后台: ${shortRole}` : (isWf ? '后台工作流' : '后台子代理'),
+      msgEn: shortRole ? `Bg: ${shortRole}` : (isWf ? 'Bg workflow' : 'Bg subagent'),
+      title: shortRole || title || (isWf ? '工作流' : '子代理')
+    };
+  }
+
+  return null;
 }
 
 async function main() {
@@ -269,6 +387,38 @@ async function main() {
         toolPhase: 'end',
         title
       });
+
+      const bgTool = detectBackgroundToolAction(payload, conversationId, title);
+      if (bgTool && bgTool.action === 'start') {
+        await postJson('/state', {
+          conversationId: bgTool.bgId,
+          parentConversationId: conversationId,
+          isBackground: true,
+          state: 'background_running',
+          message: bgTool.msgZh,
+          messageEn: bgTool.msgEn,
+          toolPhase: 'thinking',
+          title: bgTool.title
+        });
+      } else if (bgTool && bgTool.action === 'done') {
+        const targets = Array.isArray(bgTool.bgIds) && bgTool.bgIds.length > 0
+          ? bgTool.bgIds
+          : [bgTool.bgId || 'bg_clear_parent'];
+        for (const tid of targets) {
+          await postJson('/state', {
+            conversationId: tid,
+            parentConversationId: conversationId,
+            clearByParent: Boolean(bgTool.clearByParent),
+            isBackground: true,
+            state: 'idle',
+            backgroundDone: true,
+            backgroundSuccess: true,
+            message: `${bgTool.bgLabel || '后台任务'}已结束`,
+            messageEn: 'Bg task ended',
+            title: bgTool.bgLabel || title
+          });
+        }
+      }
     }
   } else if (evt === 'PostInvocation') {
     await postJson('/state', {
@@ -322,6 +472,20 @@ async function main() {
       title,
       isToolCall: true
     });
+
+    const bgToolPre = detectBackgroundToolAction(payload, conversationId, title);
+    if (bgToolPre && bgToolPre.action === 'start') {
+      await postJson('/state', {
+        conversationId: bgToolPre.bgId,
+        parentConversationId: conversationId,
+        isBackground: true,
+        state: 'background_running',
+        message: bgToolPre.msgZh,
+        messageEn: bgToolPre.msgEn,
+        toolPhase: 'thinking',
+        title: bgToolPre.title
+      });
+    }
 
     if (approvalDecision) {
       process.stdout.write(JSON.stringify({ decision: approvalDecision }));

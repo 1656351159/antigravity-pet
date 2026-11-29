@@ -2211,6 +2211,7 @@ namespace AntigravityPet
             var stale = _tasks.Values
                 .Where(t =>
                     (t.State == PetState.Running && (now - t.UpdatedAt).TotalMinutes > 10) ||
+                    (t.State == PetState.BackgroundRunning && (now - t.UpdatedAt).TotalMinutes > 60) ||
                     (t.State == PetState.Ready && _config.ReadyTimeoutSec > 0 && (now - t.UpdatedAt).TotalSeconds >= _config.ReadyTimeoutSec))
                 .Select(t => t.ConversationId)
                 .ToList();
@@ -5686,6 +5687,7 @@ namespace AntigravityPet
                     bool isBg = GetBool(data, "isBackground", false);
                     bool bgDone = GetBool(data, "backgroundDone", false);
                     bool bgOk = GetBool(data, "backgroundSuccess", true);
+                    bool clearByParent = GetBool(data, "clearByParent", false);
                     PetState parsed = ParseState(st);
                     if (isBg && parsed == PetState.Running) parsed = PetState.BackgroundRunning;
                     Dispatcher.BeginInvoke(new Action(() =>
@@ -5693,6 +5695,24 @@ namespace AntigravityPet
                         if (!IsVisible && _config.Enabled) Show();
                         if (bgDone)
                         {
+                            if (clearByParent && !string.IsNullOrWhiteSpace(parentConvId))
+                            {
+                                var childIds = _tasks.Values
+                                    .Where(t => t.State == PetState.BackgroundRunning && string.Equals(t.ParentConversationId, parentConvId, StringComparison.OrdinalIgnoreCase))
+                                    .Select(t => t.ConversationId)
+                                    .ToList();
+                                foreach (var cidItem in childIds)
+                                {
+                                    _tasks.Remove(cidItem);
+                                }
+                                if (childIds.Count > 0)
+                                {
+                                    RecomputeEffectiveState();
+                                    UpdateAccessoryVisual();
+                                    SyncFullscreenAndEdgeState();
+                                }
+                                return;
+                            }
                             TaskItem oldBg;
                             string bgLabel = title;
                             if (string.IsNullOrWhiteSpace(bgLabel) && _tasks.TryGetValue(convId, out oldBg))
