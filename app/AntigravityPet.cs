@@ -361,6 +361,7 @@ namespace AntigravityPet
         private readonly Dictionary<string, PetPack> _packs = new Dictionary<string, PetPack>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, TaskItem> _tasks = new Dictionary<string, TaskItem>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DateTime> _lastTurnStartAt = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, bool> _lastTurnIsWakeup = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         private readonly List<RecentConversation> _recentConversations = new List<RecentConversation>();
         private readonly List<PendingApproval> _pendingApprovals = new List<PendingApproval>();
         private readonly object _approvalLock = new object();
@@ -2214,7 +2215,11 @@ namespace AntigravityPet
             var stale = _tasks.Values
                 .Where(t =>
                     (t.State == PetState.Running && (now - t.UpdatedAt).TotalMinutes > 10) ||
-                    (t.State == PetState.BackgroundRunning && ((t.TtlSec > 0 && (now - t.UpdatedAt).TotalSeconds >= t.TtlSec) || (now - t.UpdatedAt).TotalMinutes > 60)) ||
+                    (t.State == PetState.BackgroundRunning && (
+                        (t.TtlSec > 0 && (now - t.UpdatedAt).TotalSeconds >= t.TtlSec) ||
+                        (!t.IsPersistentDaemon && t.TtlSec <= 0 && (now - t.UpdatedAt).TotalMinutes > 15) ||
+                        (now - t.UpdatedAt).TotalMinutes > 60
+                    )) ||
                     (t.State == PetState.Ready && _config.ReadyTimeoutSec > 0 && (now - t.UpdatedAt).TotalSeconds >= _config.ReadyTimeoutSec))
                 .Select(t => t.ConversationId)
                 .ToList();
@@ -2673,7 +2678,7 @@ namespace AntigravityPet
             }
         }
 
-        public void ReportTaskState(string conversationId, PetState newState, string message, string title, bool isToolCall, string messageEn = "", string toolPhase = "", bool isBackground = false, string parentConversationId = "", bool isPersistentDaemon = false, int bgTtlSec = 0)
+        public void ReportTaskState(string conversationId, PetState newState, string message, string title, bool isToolCall, string messageEn = "", string toolPhase = "", bool isBackground = false, string parentConversationId = "", bool isPersistentDaemon = false, int bgTtlSec = 0, bool isSystemWakeup = false)
         {
             if (string.IsNullOrWhiteSpace(conversationId)) conversationId = "default";
             bool isActiveRun = newState == PetState.Running || newState == PetState.BackgroundRunning;
@@ -2683,7 +2688,7 @@ namespace AntigravityPet
                 _toolDebounceTimer.Stop();
                 _toolIdleGapTimer.Stop();
                 _pendingToolConvId = "";
-                ApplyTaskStateCore(conversationId, newState, message, title, isToolCall, messageEn, toolPhase, isBackground, parentConversationId, isPersistentDaemon, bgTtlSec);
+                ApplyTaskStateCore(conversationId, newState, message, title, isToolCall, messageEn, toolPhase, isBackground, parentConversationId, isPersistentDaemon, bgTtlSec, isSystemWakeup);
                 return;
             }
 
@@ -2714,7 +2719,7 @@ namespace AntigravityPet
                 _toolDebounceTimer.Stop();
                 _pendingToolConvId = "";
                 _lastToolDisplayAt = DateTime.Now;
-                ApplyTaskStateCore(conversationId, newState, message, title, isToolCall, messageEn, "start", isBackground, parentConversationId, isPersistentDaemon, bgTtlSec);
+                ApplyTaskStateCore(conversationId, newState, message, title, isToolCall, messageEn, "start", isBackground, parentConversationId, isPersistentDaemon, bgTtlSec, isSystemWakeup);
                 return;
             }
 
@@ -2723,7 +2728,7 @@ namespace AntigravityPet
                 _toolDebounceTimer.Stop();
                 _pendingToolConvId = "";
                 // 工具结束立刻清除上一条工具文案，进入空档过渡态并启动 1.2s 回退计时
-                ApplyTaskStateCore(conversationId, newState, "⚡", title, false, "⚡", "end", isBackground, parentConversationId, isPersistentDaemon, bgTtlSec);
+                ApplyTaskStateCore(conversationId, newState, "⚡", title, false, "⚡", "end", isBackground, parentConversationId, isPersistentDaemon, bgTtlSec, isSystemWakeup);
                 _toolIdleGapTimer.Stop();
                 _toolIdleGapTimer.Interval = TimeSpan.FromMilliseconds(ToolIdleGapMs);
                 _toolIdleGapTimer.Start();
@@ -2733,20 +2738,23 @@ namespace AntigravityPet
             _toolDebounceTimer.Stop();
             _toolIdleGapTimer.Stop();
             _pendingToolConvId = "";
-            ApplyTaskStateCore(conversationId, newState, message, title, isToolCall, messageEn, toolPhase, isBackground, parentConversationId, isPersistentDaemon, bgTtlSec);
+            ApplyTaskStateCore(conversationId, newState, message, title, isToolCall, messageEn, toolPhase, isBackground, parentConversationId, isPersistentDaemon, bgTtlSec, isSystemWakeup);
         }
 
-        private void ApplyTaskStateCore(string conversationId, PetState newState, string message, string title, bool isToolCall, string messageEn, string toolPhase, bool isBackground, string parentConversationId, bool isPersistentDaemon = false, int bgTtlSec = 0)
+        private void ApplyTaskStateCore(string conversationId, PetState newState, string message, string title, bool isToolCall, string messageEn, string toolPhase, bool isBackground, string parentConversationId, bool isPersistentDaemon = false, int bgTtlSec = 0, bool isSystemWakeup = false)
         {
             bool isPreview = conversationId.Equals("preview", StringComparison.OrdinalIgnoreCase);
             if (!isPreview && !isBackground && newState == PetState.Running && toolPhase == "thinking")
             {
                 _lastTurnStartAt[conversationId] = DateTime.Now;
+                _lastTurnIsWakeup[conversationId] = isSystemWakeup;
             }
             if (!isPreview && !isBackground && (newState == PetState.Ready || newState == PetState.Idle))
             {
                 DateTime turnStart;
-                if (_lastTurnStartAt.TryGetValue(conversationId, out turnStart))
+                bool wasWakeup = false;
+                if (_lastTurnIsWakeup.TryGetValue(conversationId, out wasWakeup) && wasWakeup &&
+                    _lastTurnStartAt.TryGetValue(conversationId, out turnStart))
                 {
                     var finishedBg = _tasks.Values
                         .Where(t => t.State == PetState.BackgroundRunning && !t.IsPersistentDaemon &&
@@ -5152,6 +5160,18 @@ namespace AntigravityPet
 
             string stateLabel = "● " + StateToFriendlyLabel(_state);
             menu.Items.Add(new MenuItem { Header = stateLabel, IsEnabled = false });
+            int bgCount = _tasks.Values.Count(t => t.State == PetState.BackgroundRunning);
+            if (bgCount > 0)
+            {
+                menu.Items.Add(MakeMenuItem(T("清除后台任务 (" + bgCount + ")", "Clear Background (" + bgCount + ")"), () =>
+                {
+                    var keys = _tasks.Values.Where(t => t.State == PetState.BackgroundRunning).Select(t => t.ConversationId).ToList();
+                    foreach (var k in keys) _tasks.Remove(k);
+                    RecomputeEffectiveState();
+                    UpdateAccessoryVisual();
+                    SyncFullscreenAndEdgeState();
+                }));
+            }
             menu.Items.Add(new Separator());
 
             menu.Items.Add(MakeMenuItem(L("menu.quickDispatch"), () => ShowQuickDispatchWindow()));
@@ -5712,6 +5732,7 @@ namespace AntigravityPet
                     bool bgOk = GetBool(data, "backgroundSuccess", true);
                     bool clearByParent = GetBool(data, "clearByParent", false);
                     bool isPersistentDaemon = GetBool(data, "isPersistentDaemon", false);
+                    bool isSystemWakeup = GetBool(data, "isSystemWakeup", false);
                     int bgTtlSec = 0;
                     if (data != null && data.ContainsKey("bgTtlSec") && data["bgTtlSec"] != null)
                     {
@@ -5764,7 +5785,7 @@ namespace AntigravityPet
                             }
                             return;
                         }
-                        ReportTaskState(convId, parsed, msg, title, isTool, msgEn, toolPhase, isBg, parentConvId, isPersistentDaemon, bgTtlSec);
+                        ReportTaskState(convId, parsed, msg, title, isTool, msgEn, toolPhase, isBg, parentConvId, isPersistentDaemon, bgTtlSec, isSystemWakeup);
                     }));
                 }
                 else if (path == "/skin")

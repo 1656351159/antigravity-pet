@@ -178,15 +178,15 @@ function extractTitle(payload) {
 
 function detectBackground(payload) {
   if (!payload || typeof payload !== 'object') return false;
-  if (payload.isBackground === true || payload.background === true) return true;
+  if (payload.isBackground === true || payload.background === true || payload.isDaemon === true || payload.async === true) return true;
   const mode = String(payload.mode || payload.runMode || '').toLowerCase();
   if (mode === 'background' || mode === 'daemon' || mode === 'async') return true;
   const src = String(payload.hookSource || payload.source || payload.trigger || '').toLowerCase();
-  return /background|daemon|cron|subagent|schedule|timer|automation|workflow|async/.test(src);
+  return /background|daemon|cron|subagent|schedule|timer|automation|workflow|async|swarm|\bbg\b/.test(src);
 }
 
 function extractToolOutputText(payload) {
-  const raw = payload?.toolResponse ?? payload?.toolResult ?? payload?.result ?? payload?.output ?? '';
+  const raw = payload?.toolResponse ?? payload?.toolResult ?? payload?.response ?? payload?.result ?? payload?.output ?? payload?.stdout ?? payload?.content ?? '';
   if (!raw) return '';
   if (typeof raw === 'string') return raw;
   try { return JSON.stringify(raw); } catch { return ''; }
@@ -243,23 +243,25 @@ function detectBackgroundToolAction(payload, conversationId, title) {
     return null;
   }
 
-  // 2. 后台跑代码（Daemon / 短 WaitMsBeforeAsync / 输出明确转入后台任务）
-  if (lowName === 'run_command' || lowName === 'execute_command' || lowName === 'shell' || lowName === 'bash') {
-    const isDaemon = args.IsDaemon === true || args.isDaemon === true || args.background === true || args.isBackground === true;
+  // 2. 后台跑代码（Daemon / 短 WaitMsBeforeAsync / 后台进程语法 / 输出明确转入后台任务）
+  if (lowName === 'run_command' || lowName === 'execute_command' || lowName === 'shell' || lowName === 'bash' || lowName === 'terminal' || lowName === 'powershell') {
+    const isDaemon = args.IsDaemon === true || args.isDaemon === true || args.background === true || args.isBackground === true || args.async === true || args.detached === true;
     const waitMs = Number(args.WaitMsBeforeAsync ?? args.waitMsBeforeAsync);
     const isQuickAsync = Number.isFinite(waitMs) && waitMs > 0 && waitMs <= 2000;
-    const taskIdMatch = outText.match(/task id[:\s]+([a-zA-Z0-9_/-]+)/i);
+    const cmdText = String(args.CommandLine || args.command || '');
+    const cmdLooksBg = /\b(Start-Process|nohup|pm2\s+start|schtasks)\b|docker\s+run\s+.*-d\b|&\s*$/i.test(cmdText);
+    const taskIdMatch = outText.match(/task id[:\s]+([a-zA-Z0-9_/-]+)/i) || outText.match(/\b(task-\d+)\b/i);
     const outIsBg = /running as a background task|running in the background/i.test(outText);
-    if (isDaemon || isQuickAsync || outIsBg || taskIdMatch) {
-      const summary = String(args.toolSummary || args.CommandLine || args.command || '').replace(/\s+/g, ' ').trim();
+    if (isDaemon || isQuickAsync || cmdLooksBg || outIsBg || taskIdMatch) {
+      const summary = String(args.toolSummary || cmdText || '').replace(/\s+/g, ' ').trim();
       const shortSum = summary.length > 18 ? `${summary.slice(0, 18)}…` : summary;
       const bgId = taskIdMatch
         ? shortBgId(`${conversationId}:bg:cmd`, taskIdMatch[1])
-        : `${conversationId}:bg:cmd:${isDaemon ? 'daemon' : 'async'}`;
+        : `${conversationId}:bg:cmd:${(isDaemon || cmdLooksBg) ? 'daemon' : 'async'}`;
       return {
         action: 'start',
         bgId,
-        isPersistentDaemon: isDaemon,
+        isPersistentDaemon: isDaemon || cmdLooksBg,
         bgTtlSec: 0,
         msgZh: shortSum ? `后台: ${shortSum}` : '后台运行代码',
         msgEn: shortSum ? `Bg: ${shortSum}` : 'Bg command',
@@ -269,8 +271,8 @@ function detectBackgroundToolAction(payload, conversationId, title) {
     return null;
   }
 
-  // 3. Agent 自行定时（Cron / Timer / Schedule）
-  if (lowName === 'schedule' || lowName === 'cron' || lowName === 'timer' || lowName === 'set_timer') {
+  // 3. Agent 自行定时（Cron / Timer / Schedule / Automation）
+  if (lowName === 'schedule' || lowName === 'cron' || lowName === 'timer' || lowName === 'set_timer' || lowName === 'automation') {
     const cronExpr = String(args.CronExpression || args.cron || '').trim();
     const durSec = Number(args.DurationSeconds || args.duration || 0);
     const promptHint = String(args.Prompt || args.prompt || '').replace(/\s+/g, ' ').trim();
@@ -281,15 +283,15 @@ function detectBackgroundToolAction(payload, conversationId, title) {
       action: 'start',
       bgId,
       isPersistentDaemon: isCron,
-      bgTtlSec: (!isCron && durSec > 0) ? (durSec + 5) : 0,
+      bgTtlSec: (!isCron && durSec > 0) ? (durSec + 10) : 0,
       msgZh: isCron ? `定时任务 ${cronExpr || ''}`.trim() : `定时等待 ${durSec > 0 ? durSec + 's' : ''}`.trim(),
       msgEn: isCron ? `Cron ${cronExpr || ''}`.trim() : `Timer ${durSec > 0 ? durSec + 's' : ''}`.trim(),
       title: shortHint || title || (isCron ? '定时任务' : '定时等待')
     };
   }
 
-  // 4. 后台子代理与工作流
-  if (lowName === 'invoke_subagent' || lowName === 'run_workflow') {
+  // 4. 后台子代理、工作流、研究与发消息保持
+  if (lowName === 'invoke_subagent' || lowName === 'run_workflow' || lowName === 'spawn_agent' || lowName === 'create_subagent' || lowName === 'deep_research') {
     const cidMatch = outText.match(/"conversationId"\s*:\s*"([^"]+)"/i) || outText.match(/conversationId[:\s]+([a-zA-Z0-9-]+)/i);
     const roleOrDesc = String(args.Role || args.Description || args.TypeName || '').replace(/\s+/g, ' ').trim();
     const shortRole = roleOrDesc.length > 18 ? `${roleOrDesc.slice(0, 18)}…` : roleOrDesc;
@@ -298,9 +300,39 @@ function detectBackgroundToolAction(payload, conversationId, title) {
     return {
       action: 'start',
       bgId,
+      isPersistentDaemon: false,
+      bgTtlSec: 0,
       msgZh: shortRole ? `后台: ${shortRole}` : (isWf ? '后台工作流' : '后台子代理'),
       msgEn: shortRole ? `Bg: ${shortRole}` : (isWf ? 'Bg workflow' : 'Bg subagent'),
       title: shortRole || title || (isWf ? '工作流' : '子代理')
+    };
+  }
+  if (lowName === 'send_message' && args.Recipient) {
+    return {
+      action: 'start',
+      bgId: String(args.Recipient),
+      isPersistentDaemon: false,
+      bgTtlSec: 0,
+      msgZh: '后台子代理协作中',
+      msgEn: 'Bg subagent active',
+      title: title || '子代理协作'
+    };
+  }
+
+  // 5. 通用异步 / 后台工具兜底（任何包含后台参数或后台任务输出的工具）
+  const hasAnyBgArg = args.IsDaemon === true || args.isDaemon === true || args.background === true || args.isBackground === true || args.async === true;
+  const anyTaskMatch = outText.match(/task id[:\s]+([a-zA-Z0-9_/-]+)/i) || outText.match(/"conversationId"\s*:\s*"([^"]+)"/i);
+  const hasAnyBgOut = /running as a background task|running in the background|Created the following subagent/i.test(outText);
+  if (hasAnyBgArg || hasAnyBgOut || anyTaskMatch) {
+    const bgId = anyTaskMatch ? shortBgId(`${conversationId}:bg:ext`, anyTaskMatch[1]) : `${conversationId}:bg:${lowName || 'async'}`;
+    return {
+      action: 'start',
+      bgId,
+      isPersistentDaemon: args.IsDaemon === true || args.isDaemon === true,
+      bgTtlSec: 0,
+      msgZh: `后台: ${baseName || '任务'}`,
+      msgEn: `Bg: ${baseName || 'task'}`,
+      title: title || baseName || '后台任务'
     };
   }
 
@@ -342,10 +374,12 @@ async function main() {
       alive = await checkHealth();
     }
     if (alive) {
+      const isSystemWakeup = !String(payload.lastUserInput || '').trim();
       await postJson('/state', {
         conversationId,
         parentConversationId,
         isBackground,
+        isSystemWakeup,
         state: activeState,
         message: '正在思考',
         messageEn: 'Thinking',
