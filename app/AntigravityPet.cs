@@ -157,6 +157,7 @@ namespace AntigravityPet
         public PetState State;
         public bool IsBackground;
         public bool IsPersistentDaemon;
+        public bool SeenParentStop;
         public int TtlSec;
         public string InputHash;
         public string Message;
@@ -2754,21 +2755,25 @@ namespace AntigravityPet
             }
             if (!isPreview && !isBackground && (newState == PetState.Ready || newState == PetState.Idle))
             {
-                DateTime turnStart;
-                bool wasWakeup = false;
                 string curHash = "";
-                _lastTurnIsWakeup.TryGetValue(conversationId, out wasWakeup);
                 _lastTurnInputHash.TryGetValue(conversationId, out curHash);
-                if (_lastTurnStartAt.TryGetValue(conversationId, out turnStart))
+                var bgChildren = _tasks.Values
+                    .Where(t => t.State == PetState.BackgroundRunning && !t.IsPersistentDaemon &&
+                        string.Equals(t.ParentConversationId, conversationId, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                foreach (var bgItem in bgChildren)
                 {
-                    var finishedBg = _tasks.Values
-                        .Where(t => t.State == PetState.BackgroundRunning && !t.IsPersistentDaemon &&
-                            string.Equals(t.ParentConversationId, conversationId, StringComparison.OrdinalIgnoreCase) &&
-                            t.UpdatedAt < turnStart &&
-                            (wasWakeup || (!string.IsNullOrEmpty(curHash) && string.Equals(t.InputHash, curHash, StringComparison.Ordinal))))
-                        .Select(t => t.ConversationId)
-                        .ToList();
-                    foreach (var bgKey in finishedBg) _tasks.Remove(bgKey);
+                    if (!bgItem.SeenParentStop)
+                    {
+                        // 首次遇到父会话 Stop：说明主回合暂停等待后台任务，标记并保留
+                        bgItem.SeenParentStop = true;
+                    }
+                    else if (string.IsNullOrEmpty(curHash) || string.IsNullOrEmpty(bgItem.InputHash) ||
+                             string.Equals(bgItem.InputHash, curHash, StringComparison.Ordinal))
+                    {
+                        // 第二次遇到同输入（或系统唤醒）父会话 Stop：后台任务已完成并收尾，自动摘除
+                        _tasks.Remove(bgItem.ConversationId);
+                    }
                 }
             }
             if (!isPreview)
