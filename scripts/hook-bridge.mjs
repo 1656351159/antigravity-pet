@@ -20,19 +20,21 @@ const TASK_NAME = 'AntigravityPetLauncher';
 function readStdin(timeoutMs = 200) {
   return new Promise((resolve) => {
     let data = '';
-    const timer = setTimeout(() => resolve(data), timeoutMs);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { process.stdin.pause(); } catch {}
+      resolve(data);
+    };
+    const timer = setTimeout(finish, timeoutMs);
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', (chunk) => {
       data += chunk;
     });
-    process.stdin.on('end', () => {
-      clearTimeout(timer);
-      resolve(data);
-    });
-    process.stdin.on('error', () => {
-      clearTimeout(timer);
-      resolve(data);
-    });
+    process.stdin.on('end', finish);
+    process.stdin.on('error', finish);
   });
 }
 
@@ -133,6 +135,7 @@ function launchPetInRealDesktop() {
           if (err) {
             try {
               const child = spawn(MAC_BIN_PATH, [], { detached: true, stdio: 'ignore' });
+              child.on('error', () => {});
               child.unref();
             } catch {}
           }
@@ -149,12 +152,15 @@ function launchPetInRealDesktop() {
     execFile('schtasks', ['/Run', '/TN', TASK_NAME], { timeout: 600, windowsHide: true }, (err) => {
       if (err) {
         try {
-          const child = spawn(EXE_PATH, [], {
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: false
-          });
-          child.unref();
+          if (fs.existsSync(EXE_PATH)) {
+            const child = spawn(EXE_PATH, [], {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: false
+            });
+            child.on('error', () => {});
+            child.unref();
+          }
         } catch {
           // ignore
         }
@@ -282,6 +288,7 @@ async function main() {
     const cmdLine = String((toolCall.args && (toolCall.args.CommandLine || toolCall.args.command)) || '');
     const isHighRisk = isRunCommand && /(\brm\s+-rf?\b|\bRemove-Item\b|\bdel\s+\/|\bformat\s+|\bgit\s+push\b|\bgit\s+reset\s+--hard\b|\bshutdown\b|\breg\s+delete\b)/i.test(cmdLine);
 
+    let approvalDecision = null;
     if (isHighRisk) {
       const alive = await checkHealth(150);
       if (alive) {
@@ -292,12 +299,13 @@ async function main() {
           toolName,
           summary: cmdLine.slice(0, 120),
           ...(token ? { token } : {})
-        }, 46000, headers);
+        }, 42000, headers);
         if (res && typeof res === 'object' && (res.decision === 'allow' || res.decision === 'deny' || res.decision === 'ask')) {
-          const out = { decision: res.decision };
-          if (res.decision === 'deny') out.reason = '用户在桌面宠物气泡上拒绝了此操作';
-          process.stdout.write(JSON.stringify(out));
-          return;
+          if (res.decision === 'deny') {
+            process.stdout.write(JSON.stringify({ decision: 'deny', reason: '用户在桌面宠物气泡上拒绝了此操作' }));
+            return;
+          }
+          approvalDecision = res.decision;
         }
       }
     }
@@ -315,7 +323,9 @@ async function main() {
       isToolCall: true
     });
 
-    if (isRunCommand) {
+    if (approvalDecision) {
+      process.stdout.write(JSON.stringify({ decision: approvalDecision }));
+    } else if (isRunCommand) {
       process.stdout.write(JSON.stringify({ decision: 'ask' }));
     } else {
       process.stdout.write(JSON.stringify({ decision: 'allow' }));
@@ -348,6 +358,9 @@ async function main() {
   process.stdout.write('{}');
 }
 
-main().catch(() => {
+main().then(() => {
+  process.exit(0);
+}).catch(() => {
   process.stdout.write('{}');
+  process.exit(0);
 });

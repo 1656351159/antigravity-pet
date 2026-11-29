@@ -275,11 +275,20 @@ final class PetCanvasView: NSView {
             var cropped: CGImage? = nil
             if let seqFrames = pack.frameMap[row], !seqFrames.isEmpty {
                 cropped = seqFrames[frame % seqFrames.count]
+            } else if row == 2, let rightFrames = pack.frameMap[1], !rightFrames.isEmpty {
+                cropped = rightFrames[frame % rightFrames.count]
+            } else if !pack.frameMap.isEmpty, let idleFrames = pack.frameMap[0], !idleFrames.isEmpty {
+                cropped = idleFrames[frame % idleFrames.count]
             } else if let nsImg = pack.image, let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                let cellW = 192
-                let cellH = 208
-                let cropRect = CGRect(x: frame * cellW, y: row * cellH, width: cellW, height: cellH)
-                cropped = cgImg.cropping(to: cropRect)
+                let totalRows = pack.version == 1 ? 9 : 11
+                let safeRow = (row >= 0 && row < totalRows) ? row : 0
+                let cellW = max(1, cgImg.width / 8)
+                let cellH = max(1, cgImg.height / totalRows)
+                let safeCol = frame % 8
+                let cropRect = CGRect(x: safeCol * cellW, y: safeRow * cellH, width: cellW, height: cellH)
+                if cropRect.maxX <= CGFloat(cgImg.width) && cropRect.maxY <= CGFloat(cgImg.height) {
+                    cropped = cgImg.cropping(to: cropRect)
+                }
             }
             if let frameImg = cropped {
                 ctx.saveGState()
@@ -992,6 +1001,14 @@ final class PetController: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         saveConfig()
+        animTimer?.invalidate()
+        animTimer = nil
+        agyCheckTimer?.invalidate()
+        agyCheckTimer = nil
+        if let hk = hotKeyRef {
+            UnregisterEventHotKey(hk)
+            hotKeyRef = nil
+        }
         if serverSocket >= 0 { Darwin.close(serverSocket) }
     }
 
@@ -1049,21 +1066,33 @@ final class PetController: NSObject, NSApplicationDelegate {
                 let img = NSImage(contentsOfFile: sheetPath)
                 var frameMap: [Int: [CGImage]] = [:]
                 if img == nil {
-                    let actionDirs: [(Int, String)] = [
-                        (0, "idle"), (1, "walk_right"), (2, "walk_left"), (3, "wave"),
-                        (4, "jump"), (5, "blocked"), (6, "needs_input"), (7, "running"), (8, "ready")
+                    let actionDirs: [(Int, [String])] = [
+                        (0, ["idle"]),
+                        (1, ["walk_right", "running-right"]),
+                        (2, ["walk_left", "running-left"]),
+                        (3, ["wave", "waving"]),
+                        (4, ["jump", "jumping"]),
+                        (5, ["blocked", "failed"]),
+                        (6, ["needs_input", "waiting"]),
+                        (7, ["running"]),
+                        (8, ["ready", "review"])
                     ]
-                    for (rowIdx, dirName) in actionDirs {
-                        let sub = item.appendingPathComponent(dirName)
-                        if let files = try? FileManager.default.contentsOfDirectory(at: sub, includingPropertiesForKeys: nil) {
-                            let pngs = files.filter { $0.pathExtension.lowercased() == "png" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-                            var cgs: [CGImage] = []
-                            for f in pngs {
-                                if let nsF = NSImage(contentsOf: f), let cgF = nsF.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                                    cgs.append(cgF)
+                    for (rowIdx, dirNames) in actionDirs {
+                        for dirName in dirNames {
+                            let sub = item.appendingPathComponent(dirName)
+                            if let files = try? FileManager.default.contentsOfDirectory(at: sub, includingPropertiesForKeys: nil) {
+                                let pngs = files.filter { $0.pathExtension.lowercased() == "png" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                                var cgs: [CGImage] = []
+                                for f in pngs {
+                                    if let nsF = NSImage(contentsOf: f), let cgF = nsF.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                                        cgs.append(cgF)
+                                    }
+                                }
+                                if !cgs.isEmpty {
+                                    frameMap[rowIdx] = cgs
+                                    break
                                 }
                             }
-                            if !cgs.isEmpty { frameMap[rowIdx] = cgs }
                         }
                     }
                 }
@@ -2041,13 +2070,24 @@ final class PetController: NSObject, NSApplicationDelegate {
 
     func handleClient(_ client: Int32) {
         defer { Darwin.close(client) }
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
         var buf = [UInt8](repeating: 0, count: 16384)
-        let n = Darwin.recv(client, &buf, buf.count, 0)
-        guard n > 0 else { return }
-        let rawStr = String(decoding: buf[0..<n], as: UTF8.self)
-        let parts = rawStr.components(separatedBy: "\r\n\r\n")
-        let head = parts.first ?? ""
-        var bodyStr = parts.count > 1 ? parts.dropFirst().joined(separator: "\r\n\r\n") : ""
+        var rawData = Data()
+        let sepData = Data("\r\n\r\n".utf8)
+        var headerEndRange: Range<Data.Index>? = nil
+        while headerEndRange == nil && rawData.count < 65536 {
+            let n = Darwin.recv(client, &buf, buf.count, 0)
+            if n <= 0 { break }
+            rawData.append(contentsOf: buf[0..<n])
+            headerEndRange = rawData.range(of: sepData)
+        }
+        guard let sepRange = headerEndRange else { return }
+
+        let headData = rawData.subdata(in: rawData.startIndex..<sepRange.lowerBound)
+        let head = String(decoding: headData, as: UTF8.self)
+        var bodyData = rawData.subdata(in: sepRange.upperBound..<rawData.endIndex)
 
         let lines = head.components(separatedBy: "\r\n")
         let reqLine = (lines.first ?? "").components(separatedBy: " ")
@@ -2059,20 +2099,23 @@ final class PetController: NSObject, NSApplicationDelegate {
         for line in lines.dropFirst() {
             let lower = line.lowercased()
             if lower.hasPrefix("content-length:") {
-                contentLength = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
+                contentLength = min(2 * 1024 * 1024, max(0, Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0))
             } else if lower.hasPrefix("x-pet-token:") {
                 headerToken = String(line.dropFirst(12)).trimmingCharacters(in: .whitespaces)
             }
         }
-        while bodyStr.utf8.count < contentLength {
+        while bodyData.count < contentLength {
             let m = Darwin.recv(client, &buf, buf.count, 0)
             if m <= 0 { break }
-            bodyStr += String(decoding: buf[0..<m], as: UTF8.self)
+            bodyData.append(contentsOf: buf[0..<m])
+        }
+        if bodyData.count > contentLength && contentLength > 0 {
+            bodyData = bodyData.subdata(in: bodyData.startIndex..<bodyData.index(bodyData.startIndex, offsetBy: contentLength))
         }
 
         var jsonBody: [String: Any] = [:]
-        if let bd = bodyStr.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: bd) as? [String: Any] {
+        if !bodyData.isEmpty,
+           let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
             jsonBody = obj
         }
 
@@ -2296,7 +2339,7 @@ final class PetController: NSObject, NSApplicationDelegate {
                 config.AccessoriesStarUnlocked = true
                 saveConfig()
                 if isAccessorySupportedForCurrentSkin() {
-                    unlockedBannerAcc = "crown"
+                    unlockedBannerAcc = "surprise"
                     unlockedBannerShownAt = Date()
                     if !visible && config.Enabled { setPetVisible(true) }
                 }
@@ -2456,12 +2499,20 @@ final class PetController: NSObject, NSApplicationDelegate {
             guard self.compareSemver(cur, latest) < 0 else { return }
             var zipUrl = (obj["zipball_url"] as? String) ?? ""
             if let assets = obj["assets"] as? [[String: Any]] {
+                var fallbackZip = ""
                 for ast in assets {
-                    if let name = ast["name"] as? String, name.hasSuffix(".zip"),
+                    if let name = ast["name"] as? String, name.lowercased().hasSuffix(".zip"),
                        let dl = ast["browser_download_url"] as? String {
-                        zipUrl = dl
-                        break
+                        let low = name.lowercased()
+                        if low.contains("macos") || low.contains("universal") || low.contains("darwin") {
+                            zipUrl = dl
+                            break
+                        }
+                        if fallbackZip.isEmpty { fallbackZip = dl }
                     }
+                }
+                if !fallbackZip.isEmpty && zipUrl == ((obj["zipball_url"] as? String) ?? "") {
+                    zipUrl = fallbackZip
                 }
             }
             guard !zipUrl.isEmpty else { return }
@@ -2485,22 +2536,30 @@ final class PetController: NSObject, NSApplicationDelegate {
 
         var req = URLRequest(url: dlUrl, timeoutInterval: 30.0)
         req.setValue("AntigravityPet-macOS", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.downloadTask(with: req) { [weak self] tmpFile, _, err in
+        URLSession.shared.downloadTask(with: req) { [weak self] tmpFile, resp, err in
             guard let self = self else { return }
-            if let err = err ?? (tmpFile == nil ? NSError(domain: "update", code: -1) : nil), tmpFile == nil {
+            let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard err == nil, statusCode >= 200, statusCode < 300, let tmpFile = tmpFile else {
                 DispatchQueue.main.async {
                     self.isUpdatingSelf = false
                     self.selfUpdateStatusMsg = ""
                     self.canvasView.needsDisplay = true
-                    _ = err
                 }
                 return
             }
-            guard let tmpFile = tmpFile else { return }
             let stageDir = FileManager.default.temporaryDirectory.appendingPathComponent("agy-pet-update-\(UUID().uuidString)")
             try? FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
             let zipDst = stageDir.appendingPathComponent("update.zip")
-            try? FileManager.default.moveItem(at: tmpFile, to: zipDst)
+            do {
+                try FileManager.default.moveItem(at: tmpFile, to: zipDst)
+            } catch {
+                DispatchQueue.main.async {
+                    self.isUpdatingSelf = false
+                    self.selfUpdateStatusMsg = ""
+                    self.canvasView.needsDisplay = true
+                }
+                return
+            }
 
             let script = """
             #!/bin/bash

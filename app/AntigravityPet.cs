@@ -1069,6 +1069,23 @@ namespace AntigravityPet
             }
             catch { }
             try { if (_listener != null) _listener.Stop(); } catch { }
+            try
+            {
+                lock (_approvalLock)
+                {
+                    foreach (var pa in _pendingApprovals)
+                    {
+                        try
+                        {
+                            pa.Decision = "deny";
+                            pa.WaitHandle.Set();
+                        }
+                        catch { }
+                    }
+                    _pendingApprovals.Clear();
+                }
+            }
+            catch { }
         }
 
         private void SyncAutoStartRegistry(bool enable)
@@ -1078,7 +1095,11 @@ namespace AntigravityPet
                 using (var key = Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Run", true))
                 {
                     if (key == null) return;
-                    if (key.GetValue("AntigravityPet") != null)
+                    if (enable && !string.IsNullOrEmpty(_exePath) && File.Exists(_exePath))
+                    {
+                        key.SetValue("AntigravityPet", "\"" + _exePath + "\"");
+                    }
+                    else if (key.GetValue("AntigravityPet") != null)
                     {
                         key.DeleteValue("AntigravityPet", false);
                     }
@@ -2118,7 +2139,7 @@ namespace AntigravityPet
                 bool agyAlive = false;
                 try
                 {
-                    agyAlive = GetAntigravityProcesses().Count > 0;
+                    agyAlive = GetAntigravityProcessIds().Count > 0;
                 }
                 catch { }
 
@@ -2579,9 +2600,10 @@ namespace AntigravityPet
                 case PetState.Ready: SetRowFrame(8); break;
                 default:
                     BitmapSource lookFrame;
-                    if (_config.EyeFollow && TryGetMouseLookFrame(out lookFrame))
+                    int lookIdx;
+                    if (_config.EyeFollow && TryGetMouseLookFrame(out lookFrame, out lookIdx))
                     {
-                        _spriteImage.Source = ComposeFrameWithAccessory(lookFrame, _currentPack.Id, GetEffectiveAccessoryId(), 9, 0);
+                        _spriteImage.Source = ComposeFrameWithAccessory(lookFrame, _currentPack.Id, GetEffectiveAccessoryId(), 9, lookIdx);
                     }
                     else
                     {
@@ -2603,9 +2625,10 @@ namespace AntigravityPet
             _spriteImage.Source = ComposeFrameWithAccessory(list[frameIdx], _currentPack.Id, GetEffectiveAccessoryId(), actualRow, frameIdx);
         }
 
-        private bool TryGetMouseLookFrame(out BitmapSource frame)
+        private bool TryGetMouseLookFrame(out BitmapSource frame, out int lookIdx)
         {
             frame = null;
+            lookIdx = 0;
             if (_currentPack == null || _currentPack.LookFrames.Count < 8 || !IsVisible) return false;
 
             try
@@ -2636,6 +2659,7 @@ namespace AntigravityPet
                 if (deg < 0) deg += 360.0;
                 int count = _currentPack.LookFrames.Count;
                 int idx = (int)Math.Round(deg / (360.0 / count)) % count;
+                lookIdx = idx;
                 frame = _currentPack.LookFrames[idx];
                 return true;
             }
@@ -3762,7 +3786,7 @@ namespace AntigravityPet
             bool found = false;
             try
             {
-                var pids = new HashSet<int>(GetAntigravityProcesses().Select(p => p.Id));
+                var pids = GetAntigravityProcessIds();
                 if (pids.Count == 0) { foundRect = res; return false; }
                 EnumWindows((hWnd, lParam) =>
                 {
@@ -4881,9 +4905,9 @@ namespace AntigravityPet
             try
             {
                 var agyPids = new HashSet<uint>();
-                foreach (var proc in GetAntigravityProcesses())
+                foreach (int pid in GetAntigravityProcessIds())
                 {
-                    agyPids.Add((uint)proc.Id);
+                    agyPids.Add((uint)pid);
                 }
 
                 IntPtr bestMatch = IntPtr.Zero;
@@ -5406,18 +5430,24 @@ namespace AntigravityPet
 
         private static readonly string[] AntigravityProcessNames = new[] { "Antigravity", "Antigravity IDE" };
 
-        private static List<Process> GetAntigravityProcesses()
+        private static HashSet<int> GetAntigravityProcessIds()
         {
-            var list = new List<Process>();
+            var pids = new HashSet<int>();
             foreach (string name in AntigravityProcessNames)
             {
                 try
                 {
-                    list.AddRange(Process.GetProcessesByName(name));
+                    foreach (var proc in Process.GetProcessesByName(name))
+                    {
+                        using (proc)
+                        {
+                            try { pids.Add(proc.Id); } catch { }
+                        }
+                    }
                 }
                 catch { }
             }
-            return list;
+            return pids;
         }
 
         private static string FindAntigravityExePath()
@@ -5523,55 +5553,69 @@ namespace AntigravityPet
                 if (path == "/health")
                 {
                     object info = null;
-                    Dispatcher.Invoke(() =>
+                    if (_isClosing || Dispatcher.HasShutdownStarted)
                     {
-                        var hwnd = new WindowInteropHelper(this).Handle;
-                        bool win32Topmost = hwnd != IntPtr.Zero && ((GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
-                        info = new
+                        info = new { ok = true, running = false };
+                    }
+                    else
+                    {
+                        try
                         {
-                            ok = true,
-                            running = true,
-                            enabled = _config.Enabled,
-                            state = StateToApiString(_state),
-                            skin = _currentPack != null ? _currentPack.Id : _config.Skin,
-                            displayName = _currentPack != null ? GetLocalizedPackName(_currentPack) : "",
-                            visible = IsVisible,
-                            scale = _config.Scale,
-                            bubbleMode = _config.BubbleMode,
-                            bubbleStyle = IsDetailedStyle() ? "detailed" : "simple",
-                            pinnedConversationId = _config.PinnedConversationId ?? "",
-                            readyTimeoutSec = _config.ReadyTimeoutSec,
-                            snapToAgy = _config.SnapToAgy,
-                            hideOnFullscreen = _config.HideOnFullscreen,
-                            accessory = (string.IsNullOrWhiteSpace(_config.Accessory) || _config.Accessory.Equals("auto", StringComparison.OrdinalIgnoreCase)) ? "none" : _config.Accessory,
-                            effectiveAccessory = GetEffectiveAccessoryId(),
-                            accessorySupported = IsAccessorySupportedForCurrentSkin(),
-                            accessoriesStarUnlocked = _config.AccessoriesStarUnlocked,
-                            autoWalk = _config.AutoWalk,
-                            eyeFollow = _config.EyeFollow,
-                            boredomIdle = _config.BoredomIdle,
-                            keyMouseInteract = _config.KeyMouseInteract,
-                            topmost = _config.Topmost,
-                            win32Topmost = win32Topmost,
-                            autoStartOnBoot = _config.AutoStartOnBoot,
-                            checkUpdatesOnStartup = _config.CheckUpdatesOnStartup,
-                            soundAlert = _config.SoundAlert,
-                            language = string.IsNullOrWhiteSpace(_config.Language) ? "auto" : _config.Language,
-                            effectiveLanguage = GetEffectiveLanguage(),
-                            activeTasks = _tasks.Count,
-                            completedTasksCount = _config.CompletedTasksCount,
-                            toolCallsCount = _config.ToolCallsCount,
-                            uptimeMinutes = Math.Max(0, (int)Math.Round((DateTime.Now - _sessionStart).TotalMinutes)),
-                            activeConversationId = _activeConversationId,
-                            lastConversationId = _lastConversationId,
-                            activeTitle = _activeTitle,
-                            recentConversations = _recentConversations.ToArray(),
-                            availablePets = _packs.Values.OrderBy(p => GetLocalizedPackName(p)).Select(p => new { id = p.Id, displayName = GetLocalizedPackName(p), description = GetLocalizedPackDesc(p), version = p.SpriteVersion }).ToArray(),
-                            hwnd = hwnd.ToInt64(),
-                            left = Left,
-                            top = Top
-                        };
-                    });
+                            Dispatcher.Invoke(() =>
+                            {
+                                var hwnd = new WindowInteropHelper(this).Handle;
+                                bool win32Topmost = hwnd != IntPtr.Zero && ((GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+                                info = new
+                                {
+                                    ok = true,
+                                    running = true,
+                                    enabled = _config.Enabled,
+                                    state = StateToApiString(_state),
+                                    skin = _currentPack != null ? _currentPack.Id : _config.Skin,
+                                    displayName = _currentPack != null ? GetLocalizedPackName(_currentPack) : "",
+                                    visible = IsVisible,
+                                    scale = _config.Scale,
+                                    bubbleMode = _config.BubbleMode,
+                                    bubbleStyle = IsDetailedStyle() ? "detailed" : "simple",
+                                    pinnedConversationId = _config.PinnedConversationId ?? "",
+                                    readyTimeoutSec = _config.ReadyTimeoutSec,
+                                    snapToAgy = _config.SnapToAgy,
+                                    hideOnFullscreen = _config.HideOnFullscreen,
+                                    accessory = (string.IsNullOrWhiteSpace(_config.Accessory) || _config.Accessory.Equals("auto", StringComparison.OrdinalIgnoreCase)) ? "none" : _config.Accessory,
+                                    effectiveAccessory = GetEffectiveAccessoryId(),
+                                    accessorySupported = IsAccessorySupportedForCurrentSkin(),
+                                    accessoriesStarUnlocked = _config.AccessoriesStarUnlocked,
+                                    autoWalk = _config.AutoWalk,
+                                    eyeFollow = _config.EyeFollow,
+                                    boredomIdle = _config.BoredomIdle,
+                                    keyMouseInteract = _config.KeyMouseInteract,
+                                    topmost = _config.Topmost,
+                                    win32Topmost = win32Topmost,
+                                    autoStartOnBoot = _config.AutoStartOnBoot,
+                                    checkUpdatesOnStartup = _config.CheckUpdatesOnStartup,
+                                    soundAlert = _config.SoundAlert,
+                                    language = string.IsNullOrWhiteSpace(_config.Language) ? "auto" : _config.Language,
+                                    effectiveLanguage = GetEffectiveLanguage(),
+                                    activeTasks = _tasks.Count,
+                                    completedTasksCount = _config.CompletedTasksCount,
+                                    toolCallsCount = _config.ToolCallsCount,
+                                    uptimeMinutes = Math.Max(0, (int)Math.Round((DateTime.Now - _sessionStart).TotalMinutes)),
+                                    activeConversationId = _activeConversationId,
+                                    lastConversationId = _lastConversationId,
+                                    activeTitle = _activeTitle,
+                                    recentConversations = _recentConversations.ToArray(),
+                                    availablePets = _packs.Values.OrderBy(p => GetLocalizedPackName(p)).Select(p => new { id = p.Id, displayName = GetLocalizedPackName(p), description = GetLocalizedPackDesc(p), version = p.SpriteVersion }).ToArray(),
+                                    hwnd = hwnd.ToInt64(),
+                                    left = Left,
+                                    top = Top
+                                };
+                            });
+                        }
+                        catch (System.Threading.Tasks.TaskCanceledException)
+                        {
+                            info = new { ok = true, running = false };
+                        }
+                    }
                     responseJson = json.Serialize(info);
                 }
                 else if (path == "/approval")
@@ -5612,8 +5656,15 @@ namespace AntigravityPet
                             PlayPetSound("needs_input");
                         }));
 
-                        req.WaitHandle.Wait(TimeSpan.FromSeconds(waitSec));
-                        lock (_approvalLock) { _pendingApprovals.Remove(req); }
+                        try
+                        {
+                            req.WaitHandle.Wait(TimeSpan.FromSeconds(waitSec));
+                        }
+                        finally
+                        {
+                            lock (_approvalLock) { _pendingApprovals.Remove(req); }
+                            try { req.WaitHandle.Dispose(); } catch { }
+                        }
                         Dispatcher.BeginInvoke(new Action(() =>
                         {
                             UpdateVisualState();
@@ -5825,7 +5876,7 @@ namespace AntigravityPet
                             if (IsAccessorySupportedForCurrentSkin())
                             {
                                 UpdateAccessoryVisual();
-                                _unlockedBannerAcc = "crown";
+                                _unlockedBannerAcc = "surprise";
                                 _unlockedBannerShownAt = DateTime.Now;
                                 if (!IsVisible && _config.Enabled) Show();
                             }
@@ -6026,8 +6077,13 @@ namespace AntigravityPet
             if (data.ContainsKey("accessory") && data["accessory"] != null)
             {
                 string reqAcc = data["accessory"].ToString().Trim().ToLowerInvariant();
-                if (reqAcc == "auto" || string.IsNullOrEmpty(reqAcc)) reqAcc = "none";
-                if (IsAccessorySupportedForCurrentSkin() && IsAccessoryUnlocked(reqAcc, _config.CompletedTasksCount, _config.AccessoriesStarUnlocked)) { _config.Accessory = reqAcc; UpdateAccessoryVisual(); }
+                if (reqAcc == "auto" || (reqAcc != "none" && GetAccessoryUnlockMilestone(reqAcc) <= 0)) reqAcc = "none";
+                if (IsAccessorySupportedForCurrentSkin() && IsAccessoryUnlocked(reqAcc, _config.CompletedTasksCount, _config.AccessoriesStarUnlocked))
+                {
+                    _debugAccessoryOverride = null;
+                    _config.Accessory = reqAcc;
+                    UpdateAccessoryVisual();
+                }
             }
 
             UpdateVisualState();
@@ -6183,6 +6239,7 @@ namespace AntigravityPet
                         string zipUrl = GetStr(data, "zipball_url", "");
                         if (data != null && data.ContainsKey("assets") && data["assets"] is System.Collections.IEnumerable)
                         {
+                            string fallbackZip = "";
                             foreach (object obj in (System.Collections.IEnumerable)data["assets"])
                             {
                                 var asset = obj as Dictionary<string, object>;
@@ -6190,10 +6247,16 @@ namespace AntigravityPet
                                 string dl = GetStr(asset, "browser_download_url", "");
                                 if (!string.IsNullOrEmpty(dl) && aname.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                                 {
-                                    zipUrl = dl;
-                                    break;
+                                    string lower = aname.ToLowerInvariant();
+                                    if (!lower.Contains("macos") && !lower.Contains("darwin"))
+                                    {
+                                        zipUrl = dl;
+                                        break;
+                                    }
+                                    if (string.IsNullOrEmpty(fallbackZip)) fallbackZip = dl;
                                 }
                             }
+                            if (string.IsNullOrEmpty(zipUrl) && !string.IsNullOrEmpty(fallbackZip)) zipUrl = fallbackZip;
                         }
                         if (!string.IsNullOrEmpty(tag) && CompareSemVer(tag, localVer) > 0)
                         {
@@ -6253,15 +6316,22 @@ namespace AntigravityPet
                         UpdateVisualState();
                     }));
 
-                    var expandProc = Process.Start(new ProcessStartInfo
+                    using (var expandProc = Process.Start(new ProcessStartInfo
                     {
                         FileName = "powershell.exe",
                         Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"Expand-Archive -LiteralPath '" + zipFile.Replace("'", "''") + "' -DestinationPath '" + extractDir.Replace("'", "''") + "' -Force\"",
                         UseShellExecute = false,
                         CreateNoWindow = true
-                    });
-                    expandProc.WaitForExit(20000);
-                    if (expandProc.ExitCode != 0) throw new Exception("Expand-Archive failed");
+                    }))
+                    {
+                        if (expandProc == null) throw new Exception("Failed to start Expand-Archive");
+                        if (!expandProc.WaitForExit(20000))
+                        {
+                            try { expandProc.Kill(); } catch { }
+                            throw new Exception("Expand-Archive timed out");
+                        }
+                        if (expandProc.ExitCode != 0) throw new Exception("Expand-Archive failed");
+                    }
 
                     string srcDir = extractDir;
                     if (!File.Exists(System.IO.Path.Combine(srcDir, "plugin.json")))

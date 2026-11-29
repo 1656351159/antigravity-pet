@@ -60,7 +60,7 @@ try {
   const manifestDir = findPetManifestDir(workDir);
   if (!manifestDir) fail('Missing pet.json manifest inside pet pack');
 
-  const metaRaw = fs.readFileSync(path.join(manifestDir, 'pet.json'), 'utf8');
+  const metaRaw = fs.readFileSync(path.join(manifestDir, 'pet.json'), 'utf8').replace(/^\uFEFF/, '');
   let meta;
   try {
     meta = JSON.parse(metaRaw);
@@ -76,9 +76,20 @@ try {
   const displayName = String(meta.displayName || '').trim();
   if (!displayName) fail('pet.json "displayName" is required');
 
-  const sheetRel = String(meta.spritesheetPath || 'spritesheet.png');
-  const hasSheet = fs.existsSync(path.join(manifestDir, sheetRel));
-  const hasIdleDir = fs.existsSync(path.join(manifestDir, 'idle'));
+  const resolveSafeAsset = (rel) => {
+    const s = String(rel || '').trim();
+    if (!s || path.isAbsolute(s)) return null;
+    const resolved = path.resolve(manifestDir, s);
+    if (!resolved.startsWith(manifestDir + path.sep)) return null;
+    return resolved;
+  };
+
+  const sheetPath = resolveSafeAsset(meta.spritesheetPath || 'spritesheet.png');
+  if (meta.spritesheetPath && !sheetPath) fail('Invalid spritesheetPath: path traversal is not allowed');
+  const hasSheet = Boolean(sheetPath && fs.existsSync(sheetPath) && fs.statSync(sheetPath).isFile());
+  const idleDirPath = path.join(manifestDir, 'idle');
+  const hasIdleDir = fs.existsSync(idleDirPath) && fs.statSync(idleDirPath).isDirectory()
+    && fs.readdirSync(idleDirPath).some((f) => /\.(png|webp|jpg|jpeg)$/i.test(f));
   const hasRunningDir = fs.existsSync(path.join(manifestDir, 'running'));
   const singleCandidates = [
     meta.idleImage,
@@ -90,7 +101,13 @@ try {
     'avatar.png',
     'avatar.webp'
   ].filter(Boolean);
-  const hasSingleDeclared = singleCandidates.some((rel) => fs.existsSync(path.join(manifestDir, String(rel))));
+  for (const fieldVal of [meta.idleImage, meta.image].filter(Boolean)) {
+    if (!resolveSafeAsset(fieldVal)) fail('Invalid image path in pet.json: path traversal is not allowed');
+  }
+  const hasSingleDeclared = singleCandidates.some((rel) => {
+    const p = resolveSafeAsset(rel);
+    return p && fs.existsSync(p) && fs.statSync(p).isFile();
+  });
   const hasRootImage = fs.readdirSync(manifestDir).some((f) => /\.(png|webp|jpg|jpeg)$/i.test(f));
 
   if (!hasSheet && !hasIdleDir && !hasSingleDeclared && !hasRootImage) {

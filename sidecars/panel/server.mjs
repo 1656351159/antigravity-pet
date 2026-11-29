@@ -91,9 +91,25 @@ function readOfflineConfig() {
 
 function writeOfflineConfig(patch) {
   try {
+    const p = getConfigPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
     const cur = readOfflineConfig();
     const next = { ...cur, ...patch };
-    fs.writeFileSync(getConfigPath(), JSON.stringify(next), 'utf8');
+    const tmp = `${p}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next), 'utf8');
+    for (let i = 0; i < 4; i++) {
+      try {
+        fs.renameSync(tmp, p);
+        return next;
+      } catch (e) {
+        if ((e?.code === 'EPERM' || e?.code === 'EBUSY') && i < 3) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (i + 1));
+          continue;
+        }
+        try { fs.unlinkSync(tmp); } catch {}
+        throw e;
+      }
+    }
     return next;
   } catch {
     return readOfflineConfig();
@@ -387,8 +403,15 @@ function readSurpriseProgress() {
   try {
     if (fs.existsSync(SURPRISE_PROGRESS_PATH)) {
       const p = JSON.parse(fs.readFileSync(SURPRISE_PROGRESS_PATH, 'utf8'));
+      let status = p.status || 'idle';
+      if ((status === 'generating' || status === 'finalizing') && !surpriseWorkerRunning) {
+        const updatedMs = p.updatedAt ? Date.parse(p.updatedAt) : 0;
+        if (!updatedMs || (Date.now() - updatedMs) > 15000) {
+          status = fs.existsSync(SURPRISE_MANIFEST_PATH) ? 'done' : 'error';
+        }
+      }
       return {
-        status: p.status || 'idle',
+        status,
         current: Number(p.current || 0),
         total: Number(p.total || 150),
         labelZh: p.labelZh || '',
@@ -417,17 +440,48 @@ function ensureSurpriseGenerationStarted() {
       updatedAt: new Date().toISOString()
     }), 'utf8');
   } catch {}
-  const child = spawn(process.execPath, [SURPRISE_WORKER_PATH], {
-    cwd: PLUGIN_ROOT,
-    stdio: 'ignore',
-    windowsHide: true
-  });
-  child.on('exit', async () => {
+  let child;
+  try {
+    child = spawn(process.execPath, [SURPRISE_WORKER_PATH], {
+      cwd: PLUGIN_ROOT,
+      stdio: 'ignore',
+      windowsHide: true
+    });
+  } catch {
+    surpriseWorkerRunning = false;
+    return;
+  }
+  child.on('error', () => {
     surpriseWorkerRunning = false;
     try {
+      fs.writeFileSync(SURPRISE_PROGRESS_PATH, JSON.stringify({
+        status: 'error',
+        current: 0,
+        total: 150,
+        labelZh: '本地生成进程启动失败，请重试',
+        labelEn: 'Failed to launch generator worker',
+        updatedAt: new Date().toISOString()
+      }), 'utf8');
+    } catch {}
+  });
+  child.on('exit', async (code) => {
+    surpriseWorkerRunning = false;
+    try {
+      const hasManifest = fs.existsSync(SURPRISE_MANIFEST_PATH);
+      if (!hasManifest && code !== 0) {
+        fs.writeFileSync(SURPRISE_PROGRESS_PATH, JSON.stringify({
+          status: 'error',
+          current: 0,
+          total: 150,
+          labelZh: '生成意外中断，请切换后重试',
+          labelEn: 'Generation interrupted, please retry',
+          updatedAt: new Date().toISOString()
+        }), 'utf8');
+        return;
+      }
       const cfg = readOfflineConfig();
-      const patch = { SurprisePackGenerated: fs.existsSync(SURPRISE_MANIFEST_PATH) };
-      if (!Array.isArray(cfg.SurpriseCurrentPair) || cfg.SurpriseCurrentPair.length < 2) {
+      const patch = { SurprisePackGenerated: hasManifest };
+      if (hasManifest || !Array.isArray(cfg.SurpriseCurrentPair) || cfg.SurpriseCurrentPair.length < 2) {
         patch.SurpriseCurrentPair = pickTwoDistinctSlotAccessories();
         patch.SurpriseCountdown = 1 + Math.floor(Math.random() * 5);
       }
@@ -550,6 +604,9 @@ function ghApiGetJson(urlPath, timeoutMs = 4000) {
         res.on('end', () => {
           if (res.statusCode >= 200 && res.statusCode < 300) {
             try { resolve(JSON.parse(buf)); return; } catch {}
+          } else if (res.statusCode === 403 || res.statusCode === 429) {
+            resolve({ __rateLimited: true, statusCode: res.statusCode });
+            return;
           }
           resolve(null);
         });
@@ -563,7 +620,7 @@ function ghApiGetJson(urlPath, timeoutMs = 4000) {
 
 function checkGhCliStarred() {
   return new Promise((resolve) => {
-    execFile('gh', ['api', 'user/starred/Wlaeg/antigravity-pet'], { timeout: 2500 }, (err) => {
+    execFile('gh', ['api', 'user/starred/Wlaeg/antigravity-pet'], { timeout: 2500, windowsHide: true }, (err) => {
       resolve(!err);
     });
   });
@@ -571,6 +628,7 @@ function checkGhCliStarred() {
 
 async function fetchRepoStarSnapshot() {
   const repo = await ghApiGetJson('/repos/Wlaeg/antigravity-pet');
+  if (repo && repo.__rateLimited) return { rateLimited: true };
   if (!repo || typeof repo.stargazers_count !== 'number') return null;
   const count = repo.stargazers_count;
   let tailLogins = [];
@@ -625,12 +683,22 @@ async function runStarVerifyCheck() {
       return true;
     }
     const snap = await fetchRepoStarSnapshot();
-    if (snap && starVerifySession.baseCount >= 0) {
-      const hasNewCount = snap.count > starVerifySession.baseCount;
-      const hasNewLogin = snap.tailLogins.some((u) => !starVerifySession.baseTail.has(u));
-      if (hasNewCount || hasNewLogin) {
-        await completeStarUnlock();
-        return true;
+    if (snap && snap.rateLimited) {
+      stopStarVerifyTimer();
+      starVerifySession.state = 'timeout';
+      return false;
+    }
+    if (snap) {
+      if (starVerifySession.baseCount < 0) {
+        starVerifySession.baseCount = snap.count;
+        starVerifySession.baseTail = new Set(snap.tailLogins);
+      } else {
+        const hasNewCount = snap.count > starVerifySession.baseCount;
+        const hasNewLogin = snap.tailLogins.some((u) => !starVerifySession.baseTail.has(u));
+        if (hasNewCount || hasNewLogin) {
+          await completeStarUnlock();
+          return true;
+        }
       }
     }
     if (starVerifySession.state === 'verifying' && Date.now() >= starVerifySession.deadline) {
@@ -1040,7 +1108,7 @@ export async function getPetAvatars() {
         const prevRel = String(p.localPreview || `community/previews/${id}.png`).replace(/^[\\/]+/, '');
         const prevResolved = path.resolve(PLUGIN_ROOT, prevRel);
         const communityRoot = path.resolve(PLUGIN_ROOT, 'community');
-        if (prevResolved.startsWith(communityRoot) && fs.existsSync(prevResolved)) {
+        if (prevResolved.startsWith(communityRoot + path.sep) && fs.existsSync(prevResolved)) {
           const prevDataUrl = readImageAsDataUrl(prevResolved);
           if (prevDataUrl) {
             avatars[id] = prevDataUrl;
@@ -1050,7 +1118,7 @@ export async function getPetAvatars() {
         }
         const rel = String(p.localZip || '').replace(/^[\\/]+/, '');
         const resolved = rel ? path.resolve(PLUGIN_ROOT, rel) : '';
-        if (resolved && resolved.startsWith(communityRoot) && fs.existsSync(resolved)) {
+        if (resolved && resolved.startsWith(communityRoot + path.sep) && fs.existsSync(resolved)) {
           const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-avatar-'));
           try {
             await extractZipToDir(resolved, tmpDir);
@@ -1228,10 +1296,13 @@ export async function importPetPack(args = {}) {
       }
       sourceDir = path.join(tmpRoot, 'studio');
       fs.mkdirSync(sourceDir, { recursive: true });
-      fs.writeFileSync(path.join(sourceDir, 'pet.json'), JSON.stringify(metaObj, null, 2), 'utf8');
-      const targetImg = args.idleImageBase64
+      const rawImgName = args.idleImageBase64
         ? (metaObj.idleImage || 'idle.png')
         : (metaObj.spritesheetPath || 'spritesheet.png');
+      const targetImg = path.basename(String(rawImgName)) || (args.idleImageBase64 ? 'idle.png' : 'spritesheet.png');
+      if (args.idleImageBase64) metaObj.idleImage = targetImg;
+      else metaObj.spritesheetPath = targetImg;
+      fs.writeFileSync(path.join(sourceDir, 'pet.json'), JSON.stringify(metaObj, null, 2), 'utf8');
       fs.writeFileSync(path.join(sourceDir, targetImg), imgBuf);
     } else if (args.zipBase64) {
       const cleanB64 = String(args.zipBase64).replace(/^data:[^;]+;base64,/, '');
@@ -1255,7 +1326,7 @@ export async function importPetPack(args = {}) {
         const rel = String(args.localZip).replace(/^[\\/]+/, '');
         const resolved = path.resolve(PLUGIN_ROOT, rel);
         const communityRoot = path.resolve(PLUGIN_ROOT, 'community');
-        if (resolved.startsWith(communityRoot) && fs.existsSync(resolved)) {
+        if (resolved.startsWith(communityRoot + path.sep) && fs.existsSync(resolved)) {
           fs.copyFileSync(resolved, zipPath);
           downloaded = true;
         }
@@ -1371,11 +1442,20 @@ function startLocalDispatchBridge(app) {
   const token = crypto.randomBytes(16).toString('hex');
   const bridgeFile = path.join(os.homedir(), '.antigravity-pet', 'panel-bridge.json');
   const srv = http.createServer((req, res) => {
-    const url = new URL(req.url, 'http://127.0.0.1');
+    let url;
+    try { url = new URL(req.url || '/', 'http://127.0.0.1'); } catch {
+      res.writeHead(400); res.end('Bad Request'); return;
+    }
     if (req.method === 'POST' && url.pathname === '/api/dispatch') {
       let raw = '';
-      req.on('data', (c) => (raw += c));
+      let tooLarge = false;
+      req.on('data', (c) => {
+        if (tooLarge) return;
+        raw += c;
+        if (raw.length > 1024 * 1024) { tooLarge = true; res.writeHead(413); res.end('Payload Too Large'); req.destroy(); }
+      });
       req.on('end', async () => {
+        if (tooLarge) return;
         try {
           const data = raw ? JSON.parse(raw) : {};
           if (data.token !== token) {
@@ -1520,7 +1600,10 @@ if (isDirectRun) {
     console.log('[antigravity-pet panel] sidecar registered and running');
   } else {
     const server = http.createServer(async (req, res) => {
-      const url = new URL(req.url, 'http://127.0.0.1');
+      let url;
+      try { url = new URL(req.url || '/', 'http://127.0.0.1'); } catch {
+        res.writeHead(400); res.end('Bad Request'); return;
+      }
       if (req.method === 'GET' && url.pathname === '/api/ping') {
         const addr = server.address();
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1549,22 +1632,33 @@ if (isDirectRun) {
         url.pathname === '/api/github-releases'
       )) {
         let raw = '';
-        req.on('data', (c) => (raw += c));
+        let tooLarge = false;
+        req.on('data', (c) => {
+          if (tooLarge) return;
+          raw += c;
+          if (raw.length > 30 * 1024 * 1024) { tooLarge = true; res.writeHead(413); res.end('Payload Too Large'); req.destroy(); }
+        });
         req.on('end', async () => {
-          let data = {};
-          try { if (raw) data = JSON.parse(raw); } catch {}
-          let result;
-          if (url.pathname === '/api/status') result = await getSnapshot();
-          else if (url.pathname === '/api/import-pet') result = await importPetPack(data);
-          else if (url.pathname === '/api/community-pets') result = await getCommunityPets();
-          else if (url.pathname === '/api/install-community-pet') result = await installCommunityPet(data);
-          else if (url.pathname === '/api/star-community-pet') result = await toggleCommunityStar(data);
-          else if (url.pathname === '/api/delete-pet') result = await deleteCustomPet(data);
-          else if (url.pathname === '/api/pet-avatars') result = await getPetAvatars();
-          else if (url.pathname === '/api/github-releases') result = await getGithubReleases(Boolean(data && data.force));
-          else result = await applySetting(data);
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify(result));
+          if (tooLarge) return;
+          try {
+            let data = {};
+            try { if (raw) data = JSON.parse(raw); } catch {}
+            let result;
+            if (url.pathname === '/api/status') result = await getSnapshot();
+            else if (url.pathname === '/api/import-pet') result = await importPetPack(data);
+            else if (url.pathname === '/api/community-pets') result = await getCommunityPets();
+            else if (url.pathname === '/api/install-community-pet') result = await installCommunityPet(data);
+            else if (url.pathname === '/api/star-community-pet') result = await toggleCommunityStar(data);
+            else if (url.pathname === '/api/delete-pet') result = await deleteCustomPet(data);
+            else if (url.pathname === '/api/pet-avatars') result = await getPetAvatars();
+            else if (url.pathname === '/api/github-releases') result = await getGithubReleases(Boolean(data && data.force));
+            else result = await applySetting(data);
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify(result));
+          } catch (err) {
+            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: false, error: err?.message || String(err) }));
+          }
         });
         return;
       }

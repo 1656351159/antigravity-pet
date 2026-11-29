@@ -1896,7 +1896,7 @@
       accCap: '鸭舌帽',
       accCoffee: '咖啡',
       accCrown: '皇冠', accSurprise: '惊喜模式', accReroll: '换一换',
-      accCommunityDisabled: '为保证角色造型兼容性，社区宠物暂禁用成长配饰功能；切换回内置宠物即可正常使用。', accStarHint: '想要立即佩戴？去 GitHub 给项目点颗 Star，即可一键解锁全部配饰。', accStarBtn: '点 Star 解锁', accStarDone: '已通过 GitHub Star 解锁全部成长配饰', accStarHint: '¿Los quieres ya? Dale Star al repo en GitHub para desbloquear todo al instante.', accStarBtn: 'Star y Desbloquear', accStarDone: 'Todos los accesorios desbloqueados vía GitHub Star', accStarHint: '想要立即佩戴？去 GitHub 给项目点颗 Star，即可一键解锁全部配饰。', accStarBtn: '点 Star 解锁', accStarDone: '已通过 GitHub Star 解锁全部成长配饰',
+      accCommunityDisabled: '为保证角色造型兼容性，社区宠物暂禁用成长配饰功能；切换回内置宠物即可正常使用。', accStarHint: '想要立即佩戴？去 GitHub 给项目点颗 Star，即可一键解锁全部配饰。', accStarBtn: '点 Star 解锁', accStarDone: '已通过 GitHub Star 解锁全部成长配饰',
       tBoot: '随 Antigravity 启动',
       tBootSub: '打开客户端时自动拉起，关闭客户端时自动退出',
       tWalk: '待机桌面散步',
@@ -2075,11 +2075,11 @@
         if (hasNew) {
           bannerEl.innerHTML =
             '<span>' + escapeHtml(L.newVersionAvail) + ': <strong>' + escapeHtml(latest.tag) + '</strong></span>' +
-            '<a href="' + escapeHtml(latest.htmlUrl || (res && res.repoUrl) || '#') + '" target="_blank" rel="noopener">' + escapeHtml(L.viewOnGithub) + '</a>';
+            '<a href="' + escapeHtml(safeHttpUrl(latest.htmlUrl || (res && res.repoUrl))) + '" target="_blank" rel="noopener">' + escapeHtml(L.viewOnGithub) + '</a>';
         } else {
           bannerEl.innerHTML =
             '<span>' + escapeHtml(L.upToDate) + ' (v' + escapeHtml(cur.replace(/^v/i, '')) + ')</span>' +
-            '<a href="' + escapeHtml((res && res.repoUrl) || '#') + '" target="_blank" rel="noopener">' + escapeHtml(L.viewOnGithub) + '</a>';
+            '<a href="' + escapeHtml(safeHttpUrl(res && res.repoUrl)) + '" target="_blank" rel="noopener">' + escapeHtml(L.viewOnGithub) + '</a>';
         }
       } else {
         bannerEl.style.display = 'none';
@@ -2099,7 +2099,7 @@
       var dateStr = rel.publishedAt ? String(rel.publishedAt).slice(0, 10) : '';
       var isLatest = idx === 0;
       var assetsHtml = (Array.isArray(rel.assets) ? rel.assets : []).slice(0, 4).map(function (a) {
-        return '<a class="asset-chip" href="' + escapeHtml(a.downloadUrl || '#') + '" target="_blank" rel="noopener">' +
+        return '<a class="asset-chip" href="' + escapeHtml(safeHttpUrl(a.downloadUrl)) + '" target="_blank" rel="noopener">' +
           escapeHtml(a.name) + (a.size ? (' · ' + formatBytes(a.size)) : '') + '</a>';
       }).join('');
       card.innerHTML =
@@ -2113,7 +2113,7 @@
         '<div class="release-body">' + (rel.body ? renderReleaseMd(rel.body) : '<p>-</p>') + '</div>' +
         '<div class="release-foot">' +
           '<div class="release-assets">' + assetsHtml + '</div>' +
-          '<a class="release-link" href="' + escapeHtml(rel.htmlUrl || '#') + '" target="_blank" rel="noopener">' + escapeHtml(L.viewOnGithub) + '</a>' +
+          '<a class="release-link" href="' + escapeHtml(safeHttpUrl(rel.htmlUrl)) + '" target="_blank" rel="noopener">' + escapeHtml(L.viewOnGithub) + '</a>' +
         '</div>';
       listEl.appendChild(card);
     });
@@ -2160,10 +2160,18 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body || {})
     };
-    if (window.sidecar && typeof window.sidecar.fetch === 'function') {
-      return window.sidecar.fetch(endpoint, opts).then(function (r) { return r.json(); });
-    }
-    return fetch(endpoint, opts).then(function (r) { return r.json(); });
+    var p = (window.sidecar && typeof window.sidecar.fetch === 'function')
+      ? window.sidecar.fetch(endpoint, opts)
+      : fetch(endpoint, opts);
+    return p.then(function (r) {
+      if (!r || !r.ok) throw new Error('HTTP ' + (r ? r.status : 'ERR'));
+      return r.json();
+    });
+  }
+
+  function safeHttpUrl(u) {
+    var s = String(u || '').trim();
+    return /^https?:\/\//i.test(s) ? s : '#';
   }
 
   function escapeHtml(s) {
@@ -2386,7 +2394,7 @@
     var surProg = data.surpriseProgress || {};
     var isGeneratingSur = (surProg.status === 'generating' || surProg.status === 'finalizing');
     if (surBox) {
-      var showSurBox = accSupported && acc === 'surprise' && (isGeneratingSur || (Array.isArray(data.surprisePair) && data.surprisePair.length > 0));
+      var showSurBox = accSupported && acc === 'surprise' && (isGeneratingSur || surProg.status === 'error' || (Array.isArray(data.surprisePair) && data.surprisePair.length > 0));
       surBox.style.display = showSurBox ? 'block' : 'none';
       if (showSurBox) {
         if (isGeneratingSur) {
@@ -2475,15 +2483,23 @@
     }
   }
 
+  var _renderSeq = 0;
+  var _statusInFlight = false;
   function refreshStatus() {
-    apiCall('/api/status', {}).then(render).catch(function () {});
+    if (_statusInFlight) return;
+    _statusInFlight = true;
+    var seq = ++_renderSeq;
+    apiCall('/api/status', {}).then(function (res) {
+      if (seq === _renderSeq && res) render(res);
+    }).catch(function () {}).finally(function () { _statusInFlight = false; });
   }
 
   function act(action) {
+    var seq = ++_renderSeq;
     apiCall('/api/apply', { action: action }).then(function (res) {
-      render(res);
+      if (res) { _renderSeq = Math.max(_renderSeq, seq); render(res); }
       toast();
-    });
+    }).catch(function () {});
   }
 
   var _scaleDragging = false;
@@ -2531,10 +2547,11 @@
   }
 
   function setOpt(action, value) {
+    var seq = ++_renderSeq;
     apiCall('/api/apply', { action: action, value: value }).then(function (res) {
-      render(res);
+      if (res) { _renderSeq = Math.max(_renderSeq, seq); render(res); }
       toast();
-    });
+    }).catch(function () {});
   }
 
   function starUnlockAll() {
@@ -2605,7 +2622,7 @@
     var src = useFullBody ? (_croppedFullBodies[key] || _croppedAvatars[key]) : _croppedAvatars[key];
     var borderStyle = accentColor ? 'border-color:' + escapeHtml(accentColor) + '44;' : '';
     if (src) {
-      return '<span class="pet-avatar" style="' + borderStyle + '"><img class="pet-avatar-img" src="' + src + '" alt="' + escapeHtml(title || id) + '" /></span>';
+      return '<span class="pet-avatar" style="' + borderStyle + '"><img class="pet-avatar-img" src="' + escapeHtml(src) + '" alt="' + escapeHtml(title || id) + '" /></span>';
     }
     var ch = escapeHtml(String(title || id || '?').trim().charAt(0).toUpperCase() || '?');
     var colorStyle = accentColor ? 'color:' + escapeHtml(accentColor) + ';' : '';
@@ -2821,7 +2838,7 @@
       // 2. 宠物 GitHub 页
       var ghLink = document.createElement('a');
       ghLink.className = 'comm-gh-link';
-      ghLink.href = ghUrl;
+      ghLink.href = safeHttpUrl(ghUrl);
       ghLink.target = '_blank';
       ghLink.rel = 'noopener noreferrer';
       ghLink.title = L.commGithubTitle || 'GitHub';

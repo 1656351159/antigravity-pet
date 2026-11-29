@@ -53,7 +53,7 @@ function downloadFile(url, maxBytes = 20 * 1024 * 1024, redirects = 5) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
     if (parsed.protocol !== 'https:') return reject(new Error('Only HTTPS URLs are allowed'));
-    https.get(parsed, { headers: { 'User-Agent': 'AntigravityPet-Approve-Bot' }, timeout: 20000 }, (res) => {
+    const req = https.get(parsed, { headers: { 'User-Agent': 'AntigravityPet-Approve-Bot' }, timeout: 20000 }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
         res.resume();
         return downloadFile(new URL(res.headers.location, parsed).toString(), maxBytes, redirects - 1).then(resolve, reject);
@@ -66,12 +66,17 @@ function downloadFile(url, maxBytes = 20 * 1024 * 1024, redirects = 5) {
       let total = 0;
       res.on('data', (c) => {
         total += c.length;
-        if (total > maxBytes) return reject(new Error('Archive exceeds 20 MB limit'));
+        if (total > maxBytes) {
+          res.destroy();
+          return reject(new Error('Archive exceeds 20 MB limit'));
+        }
         chunks.push(c);
       });
       res.on('end', () => resolve(Buffer.concat(chunks)));
       res.on('error', reject);
-    }).on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('Download timeout')));
+    req.on('error', reject);
   });
 }
 

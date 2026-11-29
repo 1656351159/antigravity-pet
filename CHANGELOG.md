@@ -5,6 +5,23 @@ All notable changes to **Antigravity Pet** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.7.1] - 2026-11-29
+
+### Fixed
+- **Settings UI & Sidecar Panel (`ui/settings.html`, `sidecars/panel/index.html`, `sidecars/panel/server.mjs`)**:
+  - Fixed a `ReferenceError` in `ui/settings.html` caused by undefined `currentLang` references in `render()`, and refreshed installed pet status immediately after community pack installation.
+  - Added `safeHttpUrl()` protocol validation and `escapeHtml()` escaping for pet avatar URLs in `sidecars/panel/index.html`, plus request sequence guards (`_renderSeq`) and `.catch()` fallbacks to prevent stale polling snapshots from overwriting user changes.
+  - Hardened `sidecars/panel/server.mjs` with `try/catch` request error handling, payload size limits, path traversal checks (`path.basename` / `+ path.sep`), atomic config writes, stale `progress.json` recovery, and GitHub Star 403/429 rate-limit handling.
+- **MCP Server, Hooks & Surprise Worker (`scripts/pet-mcp-server.mjs`, `scripts/hook-bridge.mjs`, `scripts/surprise-agent-worker.mjs`, `scripts/validate-pet-pack.mjs`, `scripts/sync-community-stats.mjs`, `scripts/process-community-issue.mjs`)**:
+  - Fixed `Content-Length` framing edge cases, `stdin` end waiting for in-flight RPCs, `spawn` `error` handlers, `scale` `NaN` validation, and `syncRegistryAutoStart(enable)` in `pet-mcp-server.mjs`.
+  - Fixed `readStdin` timeout pause, high-risk approval state reporting, and approval timeout margin in `hook-bridge.mjs`.
+  - Balanced Surprise Mode 150-accessory slot distribution (round-robin across `head`/`face`/`hand`/`back`), added Windows `.cmd` CLI support and `EPERM`/`EBUSY` atomic write retries in `surprise-agent-worker.mjs`.
+  - Added BOM stripping and path-traversal validation in `validate-pet-pack.mjs`, plus HTTP timeout destruction and consistent ID normalization in community scripts.
+- **Windows & macOS Desktop Apps (`app/AntigravityPet.cs`, `app/AntigravityPet.swift`)**:
+  - Fixed `EyeFollow` cache key collision when wearing accessories by passing `lookIdx` to `ComposeFrameWithAccessory`.
+  - Fixed `Process` handle leaks in `GetAntigravityProcessIds()`, `PendingApproval.WaitHandle` disposal and shutdown wakeups, `/health` shutdown `TaskCanceledException` safety, `SyncAutoStartRegistry` enable branch, `starunlock` `"surprise"` banner key, and platform-aware self-update `.zip` selection.
+  - Fixed macOS `handleClient` multi-chunk UTF-8 decoding and `SO_RCVTIMEO`, dynamic sprite cell sizing and missing `walk_left` fallback in `draw`, `applicationWillTerminate` timer/hotkey cleanup, and HTTP 200 self-update checks.
+
 ## [4.7.0] - 2026-11-27
 
 ### Added

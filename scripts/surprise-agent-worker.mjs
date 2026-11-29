@@ -396,7 +396,12 @@ function tryAskLocalAgentForRecipes() {
     ].join(' ');
 
     const tryCli = (cmd, args) => new Promise((res) => {
-      execFile(cmd, args, { timeout: 12000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+      execFile(cmd, args, {
+        timeout: 30000,
+        maxBuffer: 1024 * 1024,
+        shell: process.platform === 'win32',
+        windowsHide: true
+      }, (err, stdout) => {
         if (err || !stdout) return res(null);
         const m = stdout.match(/\[[\s\S]*\]/);
         if (!m) return res(null);
@@ -466,16 +471,29 @@ function synthesizeCatalog(agentRecipes) {
     }
   }
 
-  // 补齐到 150 个：优先遍历全部 90 个独立几何剪影 + 叠加结构变体，确保 >= 2/3 全新造型而非纯换色
+  // 补齐到 150 个：round 0 覆盖全部 90 个独立几何剪影，round >= 1 按槽位轮转均衡补齐
   const slots = ['head', 'face', 'hand', 'back'];
   let round = 0;
   while (items.length < 150 && round < 20) {
-    for (const slot of slots) {
-      const table = slotTables[slot];
-      for (let si = 0; si < table.length && items.length < 150; si++) {
-        const palKey = palKeys[(si + round * 3) % palKeys.length];
-        const extraIdx = round === 0 ? -1 : ((si + round) % EXTRAS.length);
-        addItem(slot, table[si], palKey, extraIdx);
+    if (round === 0) {
+      for (const slot of slots) {
+        const table = slotTables[slot];
+        for (let si = 0; si < table.length && items.length < 150; si++) {
+          const palKey = palKeys[si % palKeys.length];
+          addItem(slot, table[si], palKey, -1);
+        }
+      }
+    } else {
+      const maxLen = Math.max(...slots.map((s) => slotTables[s].length));
+      for (let si = 0; si < maxLen && items.length < 150; si++) {
+        for (const slot of slots) {
+          if (items.length >= 150) break;
+          const table = slotTables[slot];
+          if (si >= table.length) continue;
+          const palKey = palKeys[(si + round * 3) % palKeys.length];
+          const extraIdx = (si + round) % EXTRAS.length;
+          addItem(slot, table[si], palKey, extraIdx);
+        }
       }
     }
     round++;
@@ -485,13 +503,29 @@ function synthesizeCatalog(agentRecipes) {
 
 function writeJsonAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = filePath + '.tmp';
+  const tmp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
-  fs.renameSync(tmp, filePath);
+  for (let i = 0; i < 4; i++) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (e) {
+      if ((e?.code === 'EPERM' || e?.code === 'EBUSY') && i < 3) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (i + 1));
+        continue;
+      }
+      try { fs.unlinkSync(tmp); } catch {}
+      throw e;
+    }
+  }
 }
 
 export function ensureBaseAccessoriesFile() {
-  writeJsonAtomic(BASE_ACCESSORIES_PATH, { version: 1, count: BASE_ACCESSORIES.length, items: BASE_ACCESSORIES });
+  try {
+    writeJsonAtomic(BASE_ACCESSORIES_PATH, { version: 1, count: BASE_ACCESSORIES.length, items: BASE_ACCESSORIES });
+  } catch {
+    // 插件安装目录可能只读，忽略写入失败
+  }
 }
 
 export async function runSurpriseAgentGeneration({ delayMs = 60 } = {}) {

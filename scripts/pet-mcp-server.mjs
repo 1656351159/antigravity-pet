@@ -70,9 +70,25 @@ function readOfflineConfig() {
 
 function writeOfflineConfig(patch) {
   try {
+    const p = getConfigPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
     const cur = readOfflineConfig();
     const next = { ...cur, ...patch };
-    fs.writeFileSync(getConfigPath(), JSON.stringify(next), 'utf8');
+    const tmp = `${p}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next), 'utf8');
+    for (let i = 0; i < 4; i++) {
+      try {
+        fs.renameSync(tmp, p);
+        return next;
+      } catch (e) {
+        if ((e?.code === 'EPERM' || e?.code === 'EBUSY') && i < 3) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (i + 1));
+          continue;
+        }
+        try { fs.unlinkSync(tmp); } catch {}
+        throw e;
+      }
+    }
     return next;
   } catch {
     return readOfflineConfig();
@@ -214,11 +230,15 @@ function httpRequest(method, urlPath, bodyObj = null, timeoutMs = 800) {
   });
 }
 
-function syncRegistryAutoStart() {
+function syncRegistryAutoStart(enable) {
   if (!IS_WIN) return Promise.resolve();
   return new Promise((resolve) => {
     const key = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
-    execFile('reg.exe', ['DELETE', key, '/v', 'AntigravityPet', '/f'], { timeout: 1500, windowsHide: true }, () => resolve());
+    if (enable && fs.existsSync(EXE_PATH)) {
+      execFile('reg.exe', ['ADD', key, '/v', 'AntigravityPet', '/t', 'REG_SZ', '/d', `"${EXE_PATH}"`, '/f'], { timeout: 1500, windowsHide: true }, () => resolve());
+    } else {
+      execFile('reg.exe', ['DELETE', key, '/v', 'AntigravityPet', '/f'], { timeout: 1500, windowsHide: true }, () => resolve());
+    }
   });
 }
 
@@ -243,6 +263,7 @@ function launchPetOnRealDesktop() {
           if (err) {
             try {
               const child = spawn(MAC_BIN_PATH, [], { detached: true, stdio: 'ignore' });
+              child.on('error', () => {});
               child.unref();
             } catch {}
           }
@@ -259,8 +280,11 @@ function launchPetOnRealDesktop() {
     execFile('schtasks', ['/Run', '/TN', TASK_NAME], { timeout: 1500, windowsHide: true }, (err) => {
       if (err) {
         try {
-          const child = spawn(EXE_PATH, [], { detached: true, stdio: 'ignore', windowsHide: false });
-          child.unref();
+          if (fs.existsSync(EXE_PATH)) {
+            const child = spawn(EXE_PATH, [], { detached: true, stdio: 'ignore', windowsHide: false });
+            child.on('error', () => {});
+            child.unref();
+          }
         } catch {
           // ignore
         }
@@ -365,7 +389,8 @@ async function applySetting(args = {}) {
     writeOfflineConfig({ Skin: sk });
     if (isRunning) await httpRequest('POST', '/skin', { skin: sk });
   } else if (action === 'scale') {
-    const sc = Number(value || args.scale || 1.0);
+    const rawSc = Number(value ?? args.scale ?? 1.0);
+    const sc = Number.isFinite(rawSc) ? Math.max(0.33, Math.min(3.0, Math.round(rawSc * 100) / 100)) : 1.0;
     writeOfflineConfig({ Scale: sc });
     if (isRunning) await httpRequest('POST', '/control', { action: 'scale', value: String(sc) });
   } else if (action === 'bubbleMode') {
@@ -480,7 +505,10 @@ async function applySetting(args = {}) {
   } else {
     const patch = {};
     if (args.skin !== undefined) patch.Skin = String(args.skin);
-    if (args.scale !== undefined) patch.Scale = Number(args.scale);
+    if (args.scale !== undefined) {
+      const rawSc = Number(args.scale);
+      if (Number.isFinite(rawSc)) patch.Scale = Math.max(0.33, Math.min(3.0, Math.round(rawSc * 100) / 100));
+    }
     if (args.bubbleMode !== undefined) patch.BubbleMode = String(args.bubbleMode);
     if (args.language !== undefined) patch.Language = String(args.language).toLowerCase();
     if (args.autoWalk !== undefined) patch.AutoWalk = parseBool(args.autoWalk, true);
@@ -677,11 +705,35 @@ async function handleRpc(req) {
 }
 
 let rxBuffer = Buffer.alloc(0);
+let stdinEnded = false;
+const inFlightRpcs = new Set();
+
+function trackRpc(p) {
+  inFlightRpcs.add(p);
+  p.finally(() => {
+    inFlightRpcs.delete(p);
+    if (stdinEnded && inFlightRpcs.size === 0) process.exit(0);
+  });
+}
 
 function processBuffer() {
   while (rxBuffer.length > 0) {
-    const strHead = rxBuffer.slice(0, Math.min(rxBuffer.length, 64)).toString('utf8');
-    if (strHead.startsWith('Content-Length:')) {
+    // 跳过前导空白/空行
+    let lead = 0;
+    while (lead < rxBuffer.length && (rxBuffer[lead] === 0x0d || rxBuffer[lead] === 0x0a || rxBuffer[lead] === 0x20 || rxBuffer[lead] === 0x09)) {
+      lead++;
+    }
+    if (lead > 0) {
+      rxBuffer = rxBuffer.slice(lead);
+      if (rxBuffer.length === 0) break;
+    }
+
+    const headRaw = rxBuffer.slice(0, Math.min(rxBuffer.length, 64)).toString('utf8');
+    const headLower = headRaw.toLowerCase();
+    const isHeaderPrefix = 'content-length:'.startsWith(headLower) && useContentLengthFraming !== false;
+    if (isHeaderPrefix && rxBuffer.length < 15) return;
+
+    if (/^content-length:/i.test(headRaw)) {
       useContentLengthFraming = true;
       const sepIdx = rxBuffer.indexOf('\r\n\r\n');
       if (sepIdx === -1) return;
@@ -697,7 +749,7 @@ function processBuffer() {
       const jsonText = rxBuffer.slice(sepIdx + 4, total).toString('utf8');
       rxBuffer = rxBuffer.slice(total);
       try {
-        void handleRpc(JSON.parse(jsonText));
+        trackRpc(handleRpc(JSON.parse(jsonText)));
       } catch {
         // ignore
       }
@@ -709,7 +761,7 @@ function processBuffer() {
       rxBuffer = rxBuffer.slice(nlIdx + 1);
       if (!line) continue;
       try {
-        void handleRpc(JSON.parse(line));
+        trackRpc(handleRpc(JSON.parse(line)));
       } catch {
         // ignore
       }
@@ -723,7 +775,8 @@ process.stdin.on('data', (chunk) => {
 });
 
 process.stdin.on('end', () => {
-  process.exit(0);
+  stdinEnded = true;
+  if (inFlightRpcs.size === 0) process.exit(0);
 });
 
 const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));

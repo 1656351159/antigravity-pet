@@ -13,6 +13,10 @@ const statsPath = path.join(repoRoot, 'community-stats.json');
 const repoSlug = process.env.GITHUB_REPOSITORY || 'Wlaeg/antigravity-pet';
 const token = process.env.GITHUB_TOKEN || '';
 
+function normalizePetId(raw) {
+  return String(raw || '').trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+}
+
 function ghGet(apiPath) {
   return new Promise((resolve, reject) => {
     const headers = {
@@ -20,16 +24,23 @@ function ghGet(apiPath) {
       'Accept': 'application/vnd.github+json'
     };
     if (token) headers.Authorization = `Bearer ${token}`;
-    https.get({ hostname: 'api.github.com', path: apiPath, headers, timeout: 15000 }, (res) => {
+    const req = https.get({ hostname: 'api.github.com', path: apiPath, headers, timeout: 15000 }, (res) => {
       let d = '';
       res.on('data', (c) => (d += c));
       res.on('end', () => {
         if (res.statusCode >= 400) {
           return reject(new Error(`GET ${apiPath} -> HTTP ${res.statusCode}: ${d}`));
         }
-        resolve(d ? JSON.parse(d) : {});
+        try {
+          resolve(d ? JSON.parse(d) : {});
+        } catch (err) {
+          reject(new Error(`Invalid JSON from ${apiPath}: ${err.message}`));
+        }
       });
-    }).on('error', reject);
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error(`Timeout GET ${apiPath}`)));
+    req.on('error', reject);
   });
 }
 
@@ -65,11 +76,11 @@ async function main() {
   // Collect live global downloads from Abacus counter (zero-release, cross-machine)
   const liveDownloads = {};
   await Promise.all((manifest.pets || []).map(async (pet) => {
-    const id = String(pet.id || '').trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+    const id = normalizePetId(pet.id);
     if (!id) return;
     try {
       const val = await new Promise((resolve) => {
-        https.get(`https://abacus.jasoncameron.dev/get/wlaeg-antigravity-pet/dl-${id}`, {
+        const req = https.get(`https://abacus.jasoncameron.dev/get/wlaeg-antigravity-pet/dl-${id}`, {
           headers: { 'User-Agent': 'AntigravityPet-Stats-Bot' },
           timeout: 5000
         }, (res) => {
@@ -83,7 +94,10 @@ async function main() {
               resolve(0);
             }
           });
-        }).on('error', () => resolve(0));
+          res.on('error', () => resolve(0));
+        });
+        req.on('timeout', () => { req.destroy(); resolve(0); });
+        req.on('error', () => resolve(0));
       });
       liveDownloads[id] = val;
     } catch {}
@@ -92,6 +106,7 @@ async function main() {
   const nextPets = {};
   for (const pet of (manifest.pets || [])) {
     const id = String(pet.id || '').trim().toLowerCase();
+    const normId = normalizePetId(pet.id);
     if (!id) continue;
     const prev = prevPets[id] || {};
     let stars = Number(prev.stars || 0);
@@ -113,7 +128,7 @@ async function main() {
     const downloads = Math.max(
       Number(prev.downloads || 0),
       Number(releaseDownloads[id] || 0),
-      Number(liveDownloads[id] || 0)
+      Number(liveDownloads[normId] || 0)
     );
     nextPets[id] = { stars, downloads };
   }
