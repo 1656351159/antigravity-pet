@@ -250,25 +250,24 @@ function detectBackgroundToolAction(payload, conversationId, title) {
     return null;
   }
 
-  // 2. 后台跑代码（Daemon / 短 WaitMsBeforeAsync / 后台进程语法 / 输出明确转入后台任务）
+  // 2. 后台跑代码（仅在明确 Daemon/异步参数，或 PostToolUse 确认已转入后台任务时触发）
   if (lowName === 'run_command' || lowName === 'execute_command' || lowName === 'shell' || lowName === 'bash' || lowName === 'terminal' || lowName === 'powershell') {
     const isDaemon = args.IsDaemon === true || args.isDaemon === true || args.background === true || args.isBackground === true || args.async === true || args.detached === true;
     const waitMs = Number(args.WaitMsBeforeAsync ?? args.waitMsBeforeAsync);
     const isQuickAsync = Number.isFinite(waitMs) && waitMs > 0 && waitMs <= 2000;
     const cmdText = String(args.CommandLine || args.command || '');
-    const cmdLooksBg = /\b(Start-Process|nohup|pm2\s+start|schtasks)\b|docker\s+run\s+.*-d\b|&\s*$/i.test(cmdText);
     const taskIdMatch = outText.match(/task id[:\s]+([a-zA-Z0-9_/-]+)/i) || outText.match(/\b(task-\d+)\b/i);
     const outIsBg = /running as a background task|running in the background/i.test(outText);
-    if (isDaemon || isQuickAsync || cmdLooksBg || outIsBg || taskIdMatch) {
+    if (isDaemon || isQuickAsync || outIsBg || taskIdMatch) {
       const summary = String(args.toolSummary || cmdText || '').replace(/\s+/g, ' ').trim();
       const shortSum = summary.length > 18 ? `${summary.slice(0, 18)}…` : summary;
       const bgId = taskIdMatch
         ? shortBgId(`${conversationId}:bg:cmd`, taskIdMatch[1])
-        : `${conversationId}:bg:cmd:${(isDaemon || cmdLooksBg) ? 'daemon' : 'async'}`;
+        : `${conversationId}:bg:cmd:${isDaemon ? 'daemon' : 'async'}`;
       return {
         action: 'start',
         bgId,
-        isPersistentDaemon: isDaemon || cmdLooksBg,
+        isPersistentDaemon: isDaemon,
         bgTtlSec: 0,
         msgZh: shortSum ? `后台: ${shortSum}` : '后台运行代码',
         msgEn: shortSum ? `Bg: ${shortSum}` : 'Bg command',
@@ -522,23 +521,6 @@ async function main() {
       title,
       isToolCall: true
     });
-
-    const bgToolPre = detectBackgroundToolAction(payload, conversationId, title);
-    if (bgToolPre && bgToolPre.action === 'start') {
-      await postJson('/state', {
-        conversationId: bgToolPre.bgId,
-        parentConversationId: conversationId,
-        isBackground: true,
-        isPersistentDaemon: Boolean(bgToolPre.isPersistentDaemon),
-        bgTtlSec: Number(bgToolPre.bgTtlSec || 0),
-        inputHash,
-        state: 'background_running',
-        message: bgToolPre.msgZh,
-        messageEn: bgToolPre.msgEn,
-        toolPhase: 'thinking',
-        title: bgToolPre.title
-      });
-    }
 
     if (approvalDecision) {
       process.stdout.write(JSON.stringify({ decision: approvalDecision }));
