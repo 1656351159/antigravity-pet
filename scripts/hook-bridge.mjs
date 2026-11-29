@@ -1,6 +1,7 @@
 ﻿import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -174,6 +175,12 @@ function extractTitle(payload) {
   const raw = String(payload.lastUserInput || payload.taskTitle || payload.title || '').replace(/\s+/g, ' ').trim();
   if (!raw) return '';
   return raw.length > 24 ? `${raw.slice(0, 24)}…` : raw;
+}
+
+function getInputHash(payload) {
+  const raw = String(payload?.lastUserInput || '').trim();
+  if (!raw) return '';
+  return crypto.createHash('md5').update(raw).digest('hex').slice(0, 8);
 }
 
 function detectBackground(payload) {
@@ -354,6 +361,7 @@ async function main() {
   const conversationId = payload.conversationId || 'default';
   const parentConversationId = payload.parentConversationId || payload.parentId || '';
   const title = extractTitle(payload);
+  const inputHash = getInputHash(payload);
   const isBackground = detectBackground(payload);
   const activeState = isBackground ? 'background_running' : 'running';
 
@@ -374,12 +382,13 @@ async function main() {
       alive = await checkHealth();
     }
     if (alive) {
-      const isSystemWakeup = !String(payload.lastUserInput || '').trim();
+      const isSystemWakeup = !inputHash;
       await postJson('/state', {
         conversationId,
         parentConversationId,
         isBackground,
         isSystemWakeup,
+        inputHash,
         state: activeState,
         message: '正在思考',
         messageEn: 'Thinking',
@@ -434,6 +443,7 @@ async function main() {
           isBackground: true,
           isPersistentDaemon: Boolean(bgTool.isPersistentDaemon),
           bgTtlSec: Number(bgTool.bgTtlSec || 0),
+          inputHash,
           state: 'background_running',
           message: bgTool.msgZh,
           messageEn: bgTool.msgEn,
@@ -521,6 +531,7 @@ async function main() {
         isBackground: true,
         isPersistentDaemon: Boolean(bgToolPre.isPersistentDaemon),
         bgTtlSec: Number(bgToolPre.bgTtlSec || 0),
+        inputHash,
         state: 'background_running',
         message: bgToolPre.msgZh,
         messageEn: bgToolPre.msgEn,
