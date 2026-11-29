@@ -791,6 +791,36 @@
   }
   .foot-links a { color: var(--text-2); }
   .foot-links a:hover { color: var(--text); }
+  .promo-strip {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    margin-top: 18px;
+  }
+  .promo-card {
+    margin: 0;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+  }
+  .promo-card img {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+  .promo-card figcaption {
+    padding: 10px 14px;
+    font-size: 13px;
+    color: var(--text-2);
+    border-top: 1px solid var(--border);
+  }
+  .promo-single {
+    margin-top: 22px;
+  }
+  @media (max-width: 760px) {
+    .promo-strip { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
@@ -957,6 +987,16 @@
         <p>Click the pet or its bubble to focus the exact Antigravity conversation that needs attention, even when minimized.</p>
       </div>
     </div>
+    <div class="promo-strip">
+      <figure class="promo-card">
+        <img src="https://raw.githubusercontent.com/Wlaeg/antigravity-pet/main/demo/live-awareness.gif" alt="Live tool bubbles, inline approvals, and background moon monitoring" width="720" height="280" loading="lazy">
+        <figcaption>Live tool bubbles, inline approvals, and calm background monitoring (<code>🌙</code>).</figcaption>
+      </figure>
+      <figure class="promo-card">
+        <img src="https://raw.githubusercontent.com/Wlaeg/antigravity-pet/main/demo/playful-interactions.gif" alt="Typing rhythm sync, dizzy stars, edge peeking, and autonomous nap" width="720" height="280" loading="lazy">
+        <figcaption>Typing rhythm sync (zero keylogging), 5+ keys/s dizzy stars, edge peek, and nap.</figcaption>
+      </figure>
+    </div>
   </section>
 
   <section id="states">
@@ -1015,6 +1055,10 @@
       <div class="pet"><div class="petimg" style="background-image:url(https://raw.githubusercontent.com/Wlaeg/antigravity-pet/main/pets/android-bugdroid/spritesheet.png)"></div><span class="pet-title">Android Bugdroid</span><span class="pet-id">android-bugdroid</span></div>
       <div class="pet"><div class="petimg" style="background-image:url(https://raw.githubusercontent.com/Wlaeg/antigravity-pet/main/pets/flutter-dash/spritesheet.png)"></div><span class="pet-title">Flutter Dash</span><span class="pet-id">flutter-dash</span></div>
     </div>
+    <figure class="promo-card promo-single">
+      <img src="https://raw.githubusercontent.com/Wlaeg/antigravity-pet/main/demo/mascots-and-settings.gif" alt="8 built-in pixel mascots and standalone native Settings panel with 11 locales" width="720" height="280" loading="lazy">
+      <figcaption>Switch anytime across 8 built-in mascots in the standalone Settings panel — full 11-locale localization included.</figcaption>
+    </figure>
   </section>
 
   <section id="install">
