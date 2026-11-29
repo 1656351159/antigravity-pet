@@ -259,6 +259,8 @@ function detectBackgroundToolAction(payload, conversationId, title) {
       return {
         action: 'start',
         bgId,
+        isPersistentDaemon: isDaemon,
+        bgTtlSec: 0,
         msgZh: shortSum ? `后台: ${shortSum}` : '后台运行代码',
         msgEn: shortSum ? `Bg: ${shortSum}` : 'Bg command',
         title: shortSum || title || '后台命令'
@@ -278,6 +280,8 @@ function detectBackgroundToolAction(payload, conversationId, title) {
     return {
       action: 'start',
       bgId,
+      isPersistentDaemon: isCron,
+      bgTtlSec: (!isCron && durSec > 0) ? (durSec + 5) : 0,
       msgZh: isCron ? `定时任务 ${cronExpr || ''}`.trim() : `定时等待 ${durSec > 0 ? durSec + 's' : ''}`.trim(),
       msgEn: isCron ? `Cron ${cronExpr || ''}`.trim() : `Timer ${durSec > 0 ? durSec + 's' : ''}`.trim(),
       title: shortHint || title || (isCron ? '定时任务' : '定时等待')
@@ -394,6 +398,8 @@ async function main() {
           conversationId: bgTool.bgId,
           parentConversationId: conversationId,
           isBackground: true,
+          isPersistentDaemon: Boolean(bgTool.isPersistentDaemon),
+          bgTtlSec: Number(bgTool.bgTtlSec || 0),
           state: 'background_running',
           message: bgTool.msgZh,
           messageEn: bgTool.msgEn,
@@ -479,6 +485,8 @@ async function main() {
         conversationId: bgToolPre.bgId,
         parentConversationId: conversationId,
         isBackground: true,
+        isPersistentDaemon: Boolean(bgToolPre.isPersistentDaemon),
+        bgTtlSec: Number(bgToolPre.bgTtlSec || 0),
         state: 'background_running',
         message: bgToolPre.msgZh,
         messageEn: bgToolPre.msgEn,
