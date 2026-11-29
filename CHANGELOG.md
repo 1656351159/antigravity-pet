@@ -5,6 +5,14 @@ All notable changes to **Antigravity Pet** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.7.2] - 2026-11-29
+
+### Fixed
+- **Expanded Background State Detection (`scripts/hook-bridge.mjs`, `app/AntigravityPet.cs`)**:
+  - Tracked foreground-initiated background execution as independent `background_running` tasks, covering daemon/async shell commands (`run_command`), agent-scheduled cron jobs and countdown timers (`schedule`), subagents (`invoke_subagent`), workflows (`run_workflow`), and `swarm` workers.
+  - Added automatic lifecycle cleanup when tasks are terminated (`manage_task`, `manage_subagents`, `swarm`) and when one-off async tasks or timers finish (subsequent turn wake-up reconciliation + `TtlSec` expiration), preventing persistent stale background bubbles.
+  - Added parent-session batch cleanup (`clearByParent`) and a 60-minute fallback expiration for orphaned `BackgroundRunning` tasks in `app/AntigravityPet.cs`.
+
 ## [4.7.1] - 2026-11-29
 
 ### Fixed
