@@ -5,6 +5,13 @@ All notable changes to **Antigravity Pet** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.7.3] - 2026-12-01
+
+### Fixed
+- **Opt-In Bubble Command Approval for Turbo Mode Compatibility (`scripts/hook-bridge.mjs`, `app/AntigravityPet.cs`, `app/AntigravityPet.swift`, `scripts/pet-mcp-server.mjs`, `sidecars/panel/server.mjs`, `sidecars/panel/index.html`, `ui/settings.html`)**:
+  - Added an opt-in `BubbleApproval` setting (defaulting to `false`) to control whether high-risk `run_command` tool calls trigger the pet inline Allow/Deny approval bubble, preventing unintended interruptions when Antigravity is running in Turbo mode (#13, #14).
+  - Exposed `bubbleApproval` across `/health`, `/control`, `ApplyConfigMap` / `updateConfig`, the MCP settings tool schema, and the **Inline Command Approval** toggle (`swApproval`) in both the sidecar panel and desktop settings UI.
+
 ## [4.7.2] - 2026-11-29
 
 ### Fixed
