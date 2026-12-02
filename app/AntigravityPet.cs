@@ -1810,25 +1810,47 @@ namespace AntigravityPet
             if (_movedDuringDrag)
             {
                 _singleClickTimer.Stop();
+                if (_config.SnapToAgy)
+                {
+                    _config.SnapToAgy = false;
+                }
                 SnapToScreenEdgeIfNear();
                 ClampToWorkArea();
                 SaveConfig();
+                RebuildContextMenu();
                 StartTransient(TransientAction.Jump, 5);
             }
             else if (isDoubleClick)
             {
                 _isDoubleClickGesture = false;
                 _singleClickTimer.Stop();
+
+                // 优先查找待答复 / 阻塞 / 已完成的提醒任务：直接跳转到对应对话，绝不误最小化
+                TaskItem reminderTask = _tasks.Values
+                    .Where(t => t.State == PetState.NeedsInput || t.State == PetState.Blocked || t.State == PetState.Ready)
+                    .OrderByDescending(t => GetStatePriority(t.State))
+                    .ThenByDescending(t => t.UpdatedAt)
+                    .FirstOrDefault();
+
+                if (reminderTask != null)
+                {
+                    string jumpId = !string.IsNullOrWhiteSpace(reminderTask.ParentConversationId)
+                        ? reminderTask.ParentConversationId
+                        : reminderTask.ConversationId;
+                    string jumpTitle = reminderTask.Title;
+                    _tasks.Remove(reminderTask.ConversationId);
+                    RecomputeEffectiveState();
+                    StartTransient(TransientAction.Jump, 5);
+                    OpenAntigravityConversation(jumpId, jumpTitle);
+                    return;
+                }
+
                 string convId = !string.IsNullOrWhiteSpace(_activeConversationId) ? _activeConversationId : _lastConversationId;
                 string title = _activeTitle;
                 TaskItem activeTask;
                 if (!string.IsNullOrWhiteSpace(convId) && _tasks.TryGetValue(convId, out activeTask) && !string.IsNullOrWhiteSpace(activeTask.ParentConversationId))
                 {
                     convId = activeTask.ParentConversationId;
-                }
-                if (_state == PetState.Ready || _state == PetState.NeedsInput || _state == PetState.Blocked)
-                {
-                    ClearReminderTasks();
                 }
                 StartTransient(TransientAction.Jump, 5);
                 ToggleAntigravityWindow(convId, title);
@@ -5201,24 +5223,30 @@ namespace AntigravityPet
                             ? ("antigravity://conversation/" + Uri.EscapeDataString(targetId))
                             : "antigravity://open";
 
-                        string agyExe = FindAntigravityExePath();
-
-                        if (!string.IsNullOrEmpty(agyExe))
-                        {
-                            Process.Start(new ProcessStartInfo
-                            {
-                                FileName = agyExe,
-                                Arguments = "\"" + deepLink + "\"",
-                                UseShellExecute = false
-                            });
-                        }
-                        else
+                        bool openedViaProtocol = false;
+                        try
                         {
                             Process.Start(new ProcessStartInfo
                             {
                                 FileName = deepLink,
                                 UseShellExecute = true
                             });
+                            openedViaProtocol = true;
+                        }
+                        catch { }
+
+                        if (!openedViaProtocol)
+                        {
+                            string agyExe = FindAntigravityExePath();
+                            if (!string.IsNullOrEmpty(agyExe))
+                            {
+                                Process.Start(new ProcessStartInfo
+                                {
+                                    FileName = agyExe,
+                                    Arguments = "\"" + deepLink + "\"",
+                                    UseShellExecute = false
+                                });
+                            }
                         }
 
                         if (capturedHwnd != IntPtr.Zero)
