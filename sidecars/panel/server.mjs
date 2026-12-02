@@ -71,6 +71,7 @@ function readOfflineConfig() {
     ToolCallsCount: 0,
     SnapToAgy: false,
     HideOnFullscreen: true,
+    BubbleApproval: false,
     Accessory: 'none',
     AccessoriesStarUnlocked: false,
     SurpriseCurrentPair: [],
@@ -559,6 +560,7 @@ function buildOfflineStatus(cfg) {
     readyTimeoutSec: typeof cfg.ReadyTimeoutSec === 'number' ? cfg.ReadyTimeoutSec : 30,
     snapToAgy: !!cfg.SnapToAgy,
     hideOnFullscreen: cfg.HideOnFullscreen !== false,
+    bubbleApproval: !!cfg.BubbleApproval,
     accessory: (cfg.Accessory && ACCESSORY_MILESTONES[String(cfg.Accessory).toLowerCase()]) ? String(cfg.Accessory).toLowerCase() : 'none',
     effectiveAccessory: accessorySupported ? resolveEffectiveAccessory(cfg.Accessory, cfg.CompletedTasksCount, !!cfg.AccessoriesStarUnlocked) : 'none',
     accessorySupported,
@@ -872,6 +874,10 @@ export async function applySetting(args = {}) {
     const b = parseBool(value, true);
     writeOfflineConfig({ HideOnFullscreen: b });
     if (isRunning) await httpRequest('POST', '/control', { action: 'hideOnFullscreen', value: String(b) });
+  } else if (action === 'bubbleApproval') {
+    const b = parseBool(value, false);
+    writeOfflineConfig({ BubbleApproval: b });
+    if (isRunning) await httpRequest('POST', '/control', { action: 'bubbleApproval', value: String(b) });
   } else if (action === 'accessory') {
     let acc = String(value || args.accessory || 'none').toLowerCase();
     if (acc === 'auto' || !acc || (acc !== 'none' && !ACCESSORY_MILESTONES[acc])) acc = 'none';
@@ -1413,23 +1419,39 @@ export async function deleteCustomPet(args = {}) {
   const rawId = String(args.id || '').trim().toLowerCase();
   const safeId = rawId.replace(/[^a-z0-9-_]/g, '-').replace(/^-+|-+$/g, '');
   if (!safeId) return { ok: false, error: 'Missing pet id' };
-  const targetDir = path.resolve(USER_PETS_DIR, safeId);
-  const userRoot = path.resolve(USER_PETS_DIR);
-  if (!targetDir.startsWith(userRoot + path.sep) || !fs.existsSync(targetDir)) {
-    return { ok: false, error: 'Custom pet not found' };
+
+  const allBefore = scanPetPacks();
+  if (allBefore.length <= 1) {
+    return { ok: false, error: 'At least one pet must remain' };
   }
+
+  let targetDir = '';
+  for (const rootDir of [USER_PETS_DIR, PETS_DIR]) {
+    const resolvedRoot = path.resolve(rootDir);
+    const candidate = path.resolve(resolvedRoot, safeId);
+    if (candidate.startsWith(resolvedRoot + path.sep) && fs.existsSync(candidate)) {
+      targetDir = candidate;
+      break;
+    }
+  }
+  if (!targetDir) {
+    return { ok: false, error: 'Pet not found' };
+  }
+
   try {
     fs.rmSync(targetDir, { recursive: true, force: true });
     _avatarMemCache.delete(safeId);
+    const remaining = scanPetPacks();
+    const fallbackSkin = remaining.length > 0 ? remaining[0].id : 'cyber-fox';
     const snap = await getSnapshot();
     const health = await httpRequest('GET', '/health', null, 500);
     if (health.ok) {
-      if (String(snap.skin || '').toLowerCase() === safeId) {
-        await httpRequest('POST', '/skin', { skin: 'cyber-fox' });
-      }
       await httpRequest('POST', '/reload', {});
+      if (String(snap.skin || '').toLowerCase() === safeId) {
+        await httpRequest('POST', '/skin', { skin: fallbackSkin });
+      }
     } else if (String(snap.skin || '').toLowerCase() === safeId) {
-      writeOfflineConfig({ Skin: 'cyber-fox' });
+      writeOfflineConfig({ Skin: fallbackSkin });
     }
     const nextSnapshot = await getSnapshot();
     return { ok: true, id: safeId, snapshot: nextSnapshot };

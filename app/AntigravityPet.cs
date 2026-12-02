@@ -53,6 +53,7 @@ namespace AntigravityPet
         public int ReadyTimeoutSec { get; set; } // 0 = never auto-hide, default 30s
         public bool SnapToAgy { get; set; }
         public bool HideOnFullscreen { get; set; }
+        public bool BubbleApproval { get; set; }
         public string Accessory { get; set; }    // none | slot1 | slot2 | slot3 | slot4 | surprise
         public bool AccessoriesStarUnlocked { get; set; }
         public List<string> SurpriseCurrentPair { get; set; }
@@ -85,6 +86,7 @@ namespace AntigravityPet
             ReadyTimeoutSec = 30;
             SnapToAgy = false;
             HideOnFullscreen = true;
+            BubbleApproval = false;
             Accessory = "none";
             AccessoriesStarUnlocked = false;
             SurpriseCurrentPair = new List<string>();
@@ -184,6 +186,11 @@ namespace AntigravityPet
         [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
         [DllImport("user32.dll")] private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+        [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+        [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(int dwProcessId);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] private static extern IntPtr GetTopWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
@@ -253,6 +260,8 @@ namespace AntigravityPet
         private const uint SWP_SHOWWINDOW = 0x0040;
         private const int SW_RESTORE = 9;
         private const int SW_SHOW = 5;
+        private const int SW_MINIMIZE = 6;
+        private const uint GW_HWNDNEXT = 2;
         private const int PORT = 47821;
         private const int WM_DISPLAYCHANGE = 0x007E;
         private const int WM_DPICHANGED = 0x02E0;
@@ -1810,8 +1819,19 @@ namespace AntigravityPet
             {
                 _isDoubleClickGesture = false;
                 _singleClickTimer.Stop();
-                StartTransient(TransientAction.Wave, 6);
-                ShowQuickDispatchWindow();
+                string convId = !string.IsNullOrWhiteSpace(_activeConversationId) ? _activeConversationId : _lastConversationId;
+                string title = _activeTitle;
+                TaskItem activeTask;
+                if (!string.IsNullOrWhiteSpace(convId) && _tasks.TryGetValue(convId, out activeTask) && !string.IsNullOrWhiteSpace(activeTask.ParentConversationId))
+                {
+                    convId = activeTask.ParentConversationId;
+                }
+                if (_state == PetState.Ready || _state == PetState.NeedsInput || _state == PetState.Blocked)
+                {
+                    ClearReminderTasks();
+                }
+                StartTransient(TransientAction.Jump, 5);
+                ToggleAntigravityWindow(convId, title);
             }
             else
             {
@@ -4937,15 +4957,189 @@ namespace AntigravityPet
             UpdateBubbleDisplay(badgeBg, isAlert, defaultMsg);
         }
 
-        private void OpenAntigravityConversation(string conversationId, string titleHint)
+        private static void ForceForegroundWindow(IntPtr targetHwnd)
         {
-            string targetId = string.IsNullOrWhiteSpace(conversationId) ? _lastConversationId : conversationId;
-            if (string.Equals(targetId, "preview", StringComparison.OrdinalIgnoreCase))
+            if (targetHwnd == IntPtr.Zero) return;
+            try
             {
-                targetId = _lastConversationId;
-            }
+                if (IsIconic(targetHwnd))
+                {
+                    ShowWindow(targetHwnd, SW_RESTORE);
+                }
+                else if (!IsWindowVisible(targetHwnd))
+                {
+                    ShowWindow(targetHwnd, SW_SHOW);
+                }
 
-            // 第一级：Win32 枚举所有 Antigravity 顶层窗口强制唤醒并置前
+                uint fgPid;
+                IntPtr fgHwnd = GetForegroundWindow();
+                uint fgThread = fgHwnd != IntPtr.Zero ? GetWindowThreadProcessId(fgHwnd, out fgPid) : 0;
+                uint targetPid;
+                uint targetThread = GetWindowThreadProcessId(targetHwnd, out targetPid);
+                uint curThread = GetCurrentThreadId();
+
+                bool attachedFg = false;
+                bool attachedTarget = false;
+                try
+                {
+                    if (fgThread != 0 && fgThread != curThread)
+                    {
+                        attachedFg = AttachThreadInput(curThread, fgThread, true);
+                    }
+                    if (targetThread != 0 && targetThread != curThread && targetThread != fgThread)
+                    {
+                        attachedTarget = AttachThreadInput(curThread, targetThread, true);
+                    }
+
+                    AllowSetForegroundWindow(-1);
+                    BringWindowToTop(targetHwnd);
+                    SetForegroundWindow(targetHwnd);
+                    SwitchToThisWindow(targetHwnd, true);
+                }
+                finally
+                {
+                    if (attachedTarget) AttachThreadInput(curThread, targetThread, false);
+                    if (attachedFg) AttachThreadInput(curThread, fgThread, false);
+                }
+
+                if (GetForegroundWindow() != targetHwnd)
+                {
+                    // Alt 键轻触解除 Windows 前台焦点锁
+                    const byte VK_MENU = 0x12;
+                    const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+                    const uint KEYEVENTF_KEYUP = 0x0002;
+                    keybd_event(VK_MENU, 0x45, KEYEVENTF_EXTENDEDKEY, UIntPtr.Zero);
+                    keybd_event(VK_MENU, 0x45, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, UIntPtr.Zero);
+                    BringWindowToTop(targetHwnd);
+                    SetForegroundWindow(targetHwnd);
+                }
+
+                if (GetForegroundWindow() != targetHwnd)
+                {
+                    // 最后兜底：短暂置顶再恢复，强制把窗口提到最前
+                    SetWindowPos(targetHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                    SetWindowPos(targetHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                    SetForegroundWindow(targetHwnd);
+                }
+            }
+            catch { }
+        }
+
+        private IntPtr FindBestAntigravityWindow(string titleHint, HashSet<uint> agyPids)
+        {
+            IntPtr bestMatch = IntPtr.Zero;
+            int bestScore = -1;
+            string hintNeedle = !string.IsNullOrWhiteSpace(titleHint)
+                ? Shorten(titleHint, 12).Replace("…", "")
+                : "";
+
+            if (agyPids.Count > 0)
+            {
+                EnumWindows((hWnd, lParam) =>
+                {
+                    uint pid;
+                    GetWindowThreadProcessId(hWnd, out pid);
+                    if (!agyPids.Contains(pid)) return true;
+
+                    bool isIconic = IsIconic(hWnd);
+                    bool isVisible = IsWindowVisible(hWnd);
+
+                    // 注意：最小化窗口的 GetWindowRect 为 (-32000,-32000,160x28)，切勿按尺寸过滤最小化窗口！
+                    if (!isIconic)
+                    {
+                        RECT r;
+                        if (!GetWindowRect(hWnd, out r)) return true;
+                        int w = r.Right - r.Left;
+                        int h = r.Bottom - r.Top;
+                        if (w < 240 || h < 180) return true;
+                    }
+
+                    var sb = new StringBuilder(256);
+                    GetWindowText(hWnd, sb, 256);
+                    string winTitle = sb.ToString();
+
+                    var clsSb = new StringBuilder(128);
+                    GetClassName(hWnd, clsSb, 128);
+                    string clsName = clsSb.ToString();
+
+                    if (string.IsNullOrWhiteSpace(winTitle) && !isVisible && !isIconic) return true;
+
+                    int score = 0;
+                    if (clsName.StartsWith("Chrome_WidgetWin_", StringComparison.OrdinalIgnoreCase)) score += 20;
+                    if (isVisible || isIconic) score += 30;
+                    if (!string.IsNullOrWhiteSpace(winTitle)) score += 15;
+                    if (winTitle.IndexOf("Antigravity", StringComparison.OrdinalIgnoreCase) >= 0) score += 25;
+                    if (!string.IsNullOrWhiteSpace(hintNeedle) &&
+                        winTitle.IndexOf(hintNeedle, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        score += 50;
+                    }
+
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestMatch = hWnd;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            return bestMatch;
+        }
+
+        private bool IsAntigravityTopRegularWindow(HashSet<uint> agyPids, out IntPtr topAgyHwnd)
+        {
+            topAgyHwnd = IntPtr.Zero;
+            if (agyPids == null || agyPids.Count == 0) return false;
+            try
+            {
+                IntPtr petHwnd = new WindowInteropHelper(this).Handle;
+                IntPtr h = GetTopWindow(IntPtr.Zero);
+                int guard = 0;
+                while (h != IntPtr.Zero && guard++ < 400)
+                {
+                    if (h != petHwnd && IsWindowVisible(h) && !IsIconic(h))
+                    {
+                        int ex = GetWindowLong(h, GWL_EXSTYLE);
+                        if ((ex & WS_EX_TOPMOST) == 0 && (ex & WS_EX_TOOLWINDOW) == 0)
+                        {
+                            RECT r;
+                            if (GetWindowRect(h, out r) && (r.Right - r.Left) >= 160 && (r.Bottom - r.Top) >= 120)
+                            {
+                                var sb = new StringBuilder(256);
+                                GetWindowText(h, sb, 256);
+                                string title = sb.ToString();
+                                if (!string.IsNullOrWhiteSpace(title))
+                                {
+                                    var clsSb = new StringBuilder(128);
+                                    GetClassName(h, clsSb, 128);
+                                    string cls = clsSb.ToString();
+                                    if (!string.Equals(cls, "Progman", StringComparison.OrdinalIgnoreCase) &&
+                                        !string.Equals(cls, "WorkerW", StringComparison.OrdinalIgnoreCase) &&
+                                        !string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) &&
+                                        !string.Equals(cls, "Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        uint pid;
+                                        GetWindowThreadProcessId(h, out pid);
+                                        if (agyPids.Contains(pid))
+                                        {
+                                            topAgyHwnd = h;
+                                            return true;
+                                        }
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    h = GetWindow(h, GW_HWNDNEXT);
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private void ToggleAntigravityWindow(string conversationId, string titleHint)
+        {
             try
             {
                 var agyPids = new HashSet<uint>();
@@ -4954,95 +5148,88 @@ namespace AntigravityPet
                     agyPids.Add((uint)pid);
                 }
 
-                IntPtr bestMatch = IntPtr.Zero;
-                IntPtr fallbackWin = IntPtr.Zero;
-
-                if (agyPids.Count > 0)
+                IntPtr topAgyHwnd;
+                if (IsAntigravityTopRegularWindow(agyPids, out topAgyHwnd) && topAgyHwnd != IntPtr.Zero)
                 {
-                    EnumWindows((hWnd, lParam) =>
-                    {
-                        uint pid;
-                        GetWindowThreadProcessId(hWnd, out pid);
-                        if (!agyPids.Contains(pid)) return true;
-
-                        RECT r;
-                        if (!GetWindowRect(hWnd, out r)) return true;
-                        int w = r.Right - r.Left;
-                        int h = r.Bottom - r.Top;
-                        if (w < 240 || h < 180) return true;
-
-                        var sb = new StringBuilder(256);
-                        GetWindowText(hWnd, sb, 256);
-                        string winTitle = sb.ToString();
-                        if (string.IsNullOrWhiteSpace(winTitle) && !IsWindowVisible(hWnd)) return true;
-
-                        if (fallbackWin == IntPtr.Zero) fallbackWin = hWnd;
-                        if (!string.IsNullOrWhiteSpace(titleHint) &&
-                            winTitle.IndexOf(Shorten(titleHint, 12).Replace("…", ""), StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            bestMatch = hWnd;
-                            return false;
-                        }
-                        if (winTitle.IndexOf("Antigravity", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            bestMatch = hWnd;
-                        }
-                        return true;
-                    }, IntPtr.Zero);
-                }
-
-                IntPtr targetHwnd = bestMatch != IntPtr.Zero ? bestMatch : fallbackWin;
-                if (targetHwnd != IntPtr.Zero)
-                {
-                    if (IsIconic(targetHwnd))
-                    {
-                        ShowWindow(targetHwnd, SW_RESTORE);
-                    }
-                    else
-                    {
-                        ShowWindow(targetHwnd, SW_SHOW);
-                    }
-                    // 发送空键盘事件解除前台锁定限制
-                    keybd_event(0, 0, 0, UIntPtr.Zero);
-                    BringWindowToTop(targetHwnd);
-                    SetForegroundWindow(targetHwnd);
-                    SwitchToThisWindow(targetHwnd, true);
+                    ShowWindow(topAgyHwnd, SW_MINIMIZE);
+                    return;
                 }
             }
             catch { }
 
-            // 第二级：异步通过 Electron Deep-Link 唤醒主窗（即使已关闭到后台托盘或未启动）并路由到对应对话
-            ThreadPool.QueueUserWorkItem(_ =>
+            OpenAntigravityConversation(conversationId, titleHint);
+        }
+
+        private void OpenAntigravityConversation(string conversationId, string titleHint)
+        {
+            string targetId = string.IsNullOrWhiteSpace(conversationId) ? _lastConversationId : conversationId;
+            if (string.Equals(targetId, "preview", StringComparison.OrdinalIgnoreCase))
             {
-                try
+                targetId = _lastConversationId;
+            }
+
+            IntPtr targetHwnd = IntPtr.Zero;
+
+            // 第一级：Win32 枚举所有 Antigravity 顶层窗口（含最小化到任务栏与隐藏到托盘的窗口）强制唤醒并置前
+            try
+            {
+                var agyPids = new HashSet<uint>();
+                foreach (int pid in GetAntigravityProcessIds())
                 {
-                    string deepLink = (!string.IsNullOrWhiteSpace(targetId) &&
-                                       !targetId.Equals("default", StringComparison.OrdinalIgnoreCase))
-                        ? ("antigravity://conversation/" + Uri.EscapeDataString(targetId))
-                        : "antigravity://open";
-
-                    string agyExe = FindAntigravityExePath();
-
-                    if (!string.IsNullOrEmpty(agyExe))
-                    {
-                        Process.Start(new ProcessStartInfo
-                        {
-                            FileName = agyExe,
-                            Arguments = deepLink,
-                            UseShellExecute = false
-                        });
-                    }
-                    else
-                    {
-                        Process.Start(new ProcessStartInfo
-                        {
-                            FileName = deepLink,
-                            UseShellExecute = true
-                        });
-                    }
+                    agyPids.Add((uint)pid);
                 }
-                catch { }
-            });
+
+                targetHwnd = FindBestAntigravityWindow(titleHint, agyPids);
+                if (targetHwnd != IntPtr.Zero)
+                {
+                    ForceForegroundWindow(targetHwnd);
+                }
+            }
+            catch { }
+
+            // 第二级：异步通过 Electron Deep-Link 唤醒主窗（未启动/托盘隐藏）或路由到对应对话
+            bool hasSpecificConv = !string.IsNullOrWhiteSpace(targetId) &&
+                                   !targetId.Equals("default", StringComparison.OrdinalIgnoreCase);
+            if (targetHwnd == IntPtr.Zero || hasSpecificConv)
+            {
+                IntPtr capturedHwnd = targetHwnd;
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        string deepLink = hasSpecificConv
+                            ? ("antigravity://conversation/" + Uri.EscapeDataString(targetId))
+                            : "antigravity://open";
+
+                        string agyExe = FindAntigravityExePath();
+
+                        if (!string.IsNullOrEmpty(agyExe))
+                        {
+                            Process.Start(new ProcessStartInfo
+                            {
+                                FileName = agyExe,
+                                Arguments = "\"" + deepLink + "\"",
+                                UseShellExecute = false
+                            });
+                        }
+                        else
+                        {
+                            Process.Start(new ProcessStartInfo
+                            {
+                                FileName = deepLink,
+                                UseShellExecute = true
+                            });
+                        }
+
+                        if (capturedHwnd != IntPtr.Zero)
+                        {
+                            Thread.Sleep(200);
+                            ForceForegroundWindow(capturedHwnd);
+                        }
+                    }
+                    catch { }
+                });
+            }
         }
 
         private static Style _cachedMenuStyle;
@@ -5303,6 +5490,7 @@ namespace AntigravityPet
             try
             {
                 var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/api/ping");
+                req.Proxy = null;
                 req.Method = "GET";
                 req.Timeout = 400;
                 req.ReadWriteTimeout = 400;
@@ -5359,6 +5547,25 @@ namespace AntigravityPet
             return null;
         }
 
+        private static bool IsExecutableBlockedByIfeo(string exePath)
+        {
+            try
+            {
+                string fileName = System.IO.Path.GetFileName(exePath);
+                if (string.IsNullOrEmpty(fileName)) return false;
+                using (var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\" + fileName, false))
+                {
+                    if (key == null) return false;
+                    object dbg = key.GetValue("Debugger");
+                    if (dbg != null && !string.IsNullOrWhiteSpace(dbg.ToString())) return true;
+                    object uf = key.GetValue("UseFilter");
+                    if (uf != null && Convert.ToInt32(uf) != 0) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private static string FindAppModeBrowser()
         {
             string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
@@ -5366,25 +5573,25 @@ namespace AntigravityPet
             string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var candidates = new[]
             {
-                System.IO.Path.Combine(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
-                System.IO.Path.Combine(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
-                System.IO.Path.Combine(local, "Microsoft", "Edge", "Application", "msedge.exe"),
                 System.IO.Path.Combine(pf, "Google", "Chrome", "Application", "chrome.exe"),
                 System.IO.Path.Combine(pf86, "Google", "Chrome", "Application", "chrome.exe"),
-                System.IO.Path.Combine(local, "Google", "Chrome", "Application", "chrome.exe")
+                System.IO.Path.Combine(local, "Google", "Chrome", "Application", "chrome.exe"),
+                System.IO.Path.Combine(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+                System.IO.Path.Combine(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+                System.IO.Path.Combine(local, "Microsoft", "Edge", "Application", "msedge.exe")
             };
             foreach (string p in candidates)
             {
                 try
                 {
-                    if (!string.IsNullOrEmpty(p) && File.Exists(p)) return p;
+                    if (!string.IsNullOrEmpty(p) && File.Exists(p) && !IsExecutableBlockedByIfeo(p)) return p;
                 }
                 catch { }
             }
             return null;
         }
 
-        private void OpenStandaloneSettingsWindow()
+        public void OpenStandaloneSettingsWindow()
         {
             ThreadPool.QueueUserWorkItem(_ =>
             {
@@ -5454,18 +5661,23 @@ namespace AntigravityPet
 
                     string url = "http://127.0.0.1:" + port + "/";
                     string browserExe = FindAppModeBrowser();
+                    bool launched = false;
                     if (!string.IsNullOrEmpty(browserExe))
                     {
                         string profileDir = System.IO.Path.Combine(dataDir, "PanelProfile");
                         Directory.CreateDirectory(profileDir);
-                        Process.Start(new ProcessStartInfo
+                        var proc = Process.Start(new ProcessStartInfo
                         {
                             FileName = browserExe,
-                            Arguments = "--app=\"" + url + "\" --window-size=460,800 --user-data-dir=\"" + profileDir + "\"",
+                            Arguments = "--app=\"" + url + "\" --window-size=480,820 --user-data-dir=\"" + profileDir + "\"",
                             UseShellExecute = false
                         });
+                        if (proc != null)
+                        {
+                            launched = true;
+                        }
                     }
-                    else
+                    if (!launched)
                     {
                         Process.Start(new ProcessStartInfo
                         {
@@ -5637,6 +5849,7 @@ namespace AntigravityPet
                                     readyTimeoutSec = _config.ReadyTimeoutSec,
                                     snapToAgy = _config.SnapToAgy,
                                     hideOnFullscreen = _config.HideOnFullscreen,
+                                    bubbleApproval = _config.BubbleApproval,
                                     accessory = (string.IsNullOrWhiteSpace(_config.Accessory) || _config.Accessory.Equals("auto", StringComparison.OrdinalIgnoreCase)) ? "none" : _config.Accessory,
                                     effectiveAccessory = GetEffectiveAccessoryId(),
                                     accessorySupported = IsAccessorySupportedForCurrentSkin(),
@@ -5832,6 +6045,10 @@ namespace AntigravityPet
                         {
                             string cid = !string.IsNullOrWhiteSpace(val) ? val : (!string.IsNullOrWhiteSpace(_activeConversationId) ? _activeConversationId : _lastConversationId);
                             OpenAntigravityConversation(cid, _activeTitle);
+                        }
+                        else if (action == "settings")
+                        {
+                            OpenStandaloneSettingsWindow();
                         }
                         else if (action == "walk") { _tasks.Clear(); RecomputeEffectiveState(); StartRandomWalk(); }
                         else if (action == "wave") StartTransient(TransientAction.Wave, 8);
@@ -6032,6 +6249,12 @@ namespace AntigravityPet
                             SaveConfig();
                             RebuildContextMenu();
                         }
+                        else if (action == "bubbleapproval")
+                        {
+                            _config.BubbleApproval = ParseBoolStr(val, !_config.BubbleApproval);
+                            SaveConfig();
+                            RebuildContextMenu();
+                        }
                         else if (action == "accessory")
                         {
                             string reqAcc = string.IsNullOrWhiteSpace(val) ? "none" : val.Trim().ToLowerInvariant();
@@ -6156,6 +6379,7 @@ namespace AntigravityPet
             if (data.ContainsKey("soundAlert")) _config.SoundAlert = GetBool(data, "soundAlert", _config.SoundAlert);
             if (data.ContainsKey("snapToAgy")) _config.SnapToAgy = GetBool(data, "snapToAgy", _config.SnapToAgy);
             if (data.ContainsKey("hideOnFullscreen")) _config.HideOnFullscreen = GetBool(data, "hideOnFullscreen", _config.HideOnFullscreen);
+            if (data.ContainsKey("bubbleApproval")) _config.BubbleApproval = GetBool(data, "bubbleApproval", _config.BubbleApproval);
             if (data.ContainsKey("accessoriesStarUnlocked")) { _config.AccessoriesStarUnlocked = GetBool(data, "accessoriesStarUnlocked", _config.AccessoriesStarUnlocked); UpdateAccessoryVisual(); }
             if (data.ContainsKey("accessory") && data["accessory"] != null)
             {
@@ -6644,6 +6868,10 @@ namespace AntigravityPet
         public static void Main(string[] args)
         {
             EnablePerMonitorDpiAwareness();
+            bool openSettings = args != null && args.Any(a =>
+                string.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(a, "-settings", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(a, "/settings", StringComparison.OrdinalIgnoreCase));
             bool createdNew;
             using (var mutex = new Mutex(true, "AntigravityPetSingleInstanceMutex", out createdNew))
             {
@@ -6652,9 +6880,11 @@ namespace AntigravityPet
                     try
                     {
                         var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + PORT + "/control");
+                        req.Proxy = null;
                         req.Method = "POST";
-                        req.Timeout = 500;
-                        byte[] data = Encoding.UTF8.GetBytes("{\"action\":\"show\"}");
+                        req.Timeout = 1000;
+                        string payload = openSettings ? "{\"action\":\"settings\"}" : "{\"action\":\"show\"}";
+                        byte[] data = Encoding.UTF8.GetBytes(payload);
                         req.ContentType = "application/json";
                         req.ContentLength = data.Length;
                         using (var stream = req.GetRequestStream()) stream.Write(data, 0, data.Length);
@@ -6669,6 +6899,10 @@ namespace AntigravityPet
                 var win = new PetWindow();
                 app.MainWindow = win;
                 win.Show();
+                if (openSettings)
+                {
+                    win.Dispatcher.BeginInvoke(new Action(() => win.OpenStandaloneSettingsWindow()));
+                }
                 app.Run();
             }
         }
